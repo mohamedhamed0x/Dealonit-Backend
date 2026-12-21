@@ -6,3 +6,6 @@ private-uploads/
 !.env.example
 npm-debug.log*
 .DS_Store
+.env.example
+docs
+front 
