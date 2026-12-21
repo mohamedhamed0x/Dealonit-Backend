@@ -10,3 +10,5 @@ front/
 
 npm-debug.log*
 .DS_Store
+
+server1.js
