@@ -1,11 +1,12 @@
 node_modules/
 uploads/
 private-uploads/
+
 .env
 .env.*
-!.env.example
+
+docs/
+front/
+
 npm-debug.log*
 .DS_Store
-.env.example
-docs
-front 
