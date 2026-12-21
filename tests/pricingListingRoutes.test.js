@@ -327,7 +327,43 @@ test("POST_SALE_COMMISSION listing requires Amanah acknowledgement and publishes
   );
   const publicDetail = await requestJson("GET", `/listings/${stored._id}`);
   assert.equal(publicDetail.status, 200);
-  assert.equal(publicDetail.body.data.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(Number(publicDetail.body.data.price), 250);
+  assert.equal(publicDetail.body.data.pricingModel, undefined);
+  assert.equal(publicDetail.body.data.prepaidPricing, undefined);
+  assert.equal(publicDetail.body.data.amanahAcknowledged, undefined);
+
+  const otherDetail = await requestJson("GET", `/listings/${stored._id}`, {
+    token: otherToken,
+  });
+  assert.equal(otherDetail.status, 200);
+  assert.equal(otherDetail.body.data.pricingModel, undefined);
+  assert.equal(otherDetail.body.data.amanahAcknowledged, undefined);
+
+  const ownerDetail = await requestJson("GET", `/listings/${stored._id}`, {
+    token: ownerToken,
+  });
+  assert.equal(ownerDetail.status, 200);
+  assert.equal(ownerDetail.body.data.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(ownerDetail.body.data.amanahAcknowledged, true);
+  assert.ok(ownerDetail.body.data.amanahAcknowledgedAt);
+  assert.equal(
+    ownerDetail.body.data.amanahAcknowledgementVersion,
+    "amanah-v1",
+  );
+
+  const publicList = await requestJson("GET", "/listings");
+  assert.equal(publicList.status, 200);
+  assert.equal(publicList.body.data[0].pricingModel, undefined);
+  assert.equal(Number(publicList.body.data[0].price), 250);
+
+  const ownerList = await requestJson("GET", "/listings", {
+    token: ownerToken,
+  });
+  assert.equal(ownerList.status, 200);
+  const ownItem = ownerList.body.data.find(
+    (item) => item._id === stored._id,
+  );
+  assert.equal(ownItem.pricingModel, "POST_SALE_COMMISSION");
 });
 
 test("public listing queries keep legacy visibility but hide unpaid and expired prepaid listings", async () => {
@@ -397,6 +433,22 @@ test("public listing queries keep legacy visibility but hide unpaid and expired 
     anonymousOwnerList.body.data.map((item) => item._id).sort(),
     ["legacy-1", "post-sale-1", "prepaid-active"],
   );
+  for (const item of anonymousOwnerList.body.data) {
+    assert.equal(item.pricingModel, undefined);
+    assert.equal(item.prepaidPricing, undefined);
+    assert.equal(item.expiresAt, undefined);
+  }
+
+  const otherOwnerList = await requestJson(
+    "GET",
+    "/users/u-owner/listings",
+    { token: otherToken },
+  );
+  assert.equal(otherOwnerList.status, 200);
+  for (const item of otherOwnerList.body.data) {
+    assert.equal(item.pricingModel, undefined);
+    assert.equal(item.expiresAt, undefined);
+  }
 
   const ownerList = await requestJson("GET", "/users/u-owner/listings", {
     token: ownerToken,
@@ -406,6 +458,11 @@ test("public listing queries keep legacy visibility but hide unpaid and expired 
     ownerList.body.data.some((item) => item._id === "prepaid-pending"),
     "owner sees their unpaid prepaid listing in the seller dashboard",
   );
+  const ownerPrepaid = ownerList.body.data.find(
+    (item) => item._id === "prepaid-active",
+  );
+  assert.equal(ownerPrepaid.pricingModel, "PREPAID");
+  assert.ok(ownerPrepaid.expiresAt);
 });
 
 test("prepaid payment endpoint requires auth, ownership and creates or reuses the SAR 115 invoice", async () => {

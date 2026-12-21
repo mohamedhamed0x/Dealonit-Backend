@@ -19,6 +19,10 @@ const {
   buildPrepaidPricingSnapshot,
   isValidPricingModel,
 } = require("../utils/pricing");
+const {
+  serializeListingForViewer,
+  serializeListingsForViewer,
+} = require("../utils/listingPrivacy");
 
 /**
  * Public visibility:
@@ -213,7 +217,8 @@ exports.createListing = async (req, res, next) => {
         io.to("admins").emit("adminNotification", notification);
         io.emit("newListing", {
           message: "New listing created",
-          listing: populatedListing,
+          // Public broadcast: never leak owner-only pricing metadata.
+          listing: serializeListingForViewer(populatedListing, null),
         });
       }
     }
@@ -265,7 +270,7 @@ exports.getListings = async (req, res, next) => {
 
     res.json({
       success: true,
-      data: listings,
+      data: serializeListingsForViewer(listings, req.user),
       pagination: { total, page, limit },
     });
   } catch (err) {
@@ -288,7 +293,10 @@ exports.getListing = async (req, res, next) => {
         .json({ success: false, message: "Listing not found" });
     }
 
-    res.json({ success: true, data: listing });
+    res.json({
+      success: true,
+      data: serializeListingForViewer(listing, req.user),
+    });
   } catch (err) {
     next(err);
   }

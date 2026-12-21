@@ -29,7 +29,7 @@ const {
   initiatePrepaidPayment,
 } = require("../controllers/closureController");
 
-const { protect } = require("../middleware/auth");
+const { protect, optionalProtect } = require("../middleware/auth");
 
 const router = express.Router();
 
@@ -143,7 +143,7 @@ router.post(
   createListing,
 );
 
-router.get("/", getListings);
+router.get("/", optionalProtect, getListings);
 router.get("/:id/payment-state", protect, getListingPaymentState);
 router.post("/:id/prepaid-payment", protect, initiatePrepaidPayment);
 router.get("/:id/closure", protect, getListingClosure);
@@ -157,7 +157,7 @@ router.post(
   ],
   closeListing,
 );
-router.get("/:id", getListing);
+router.get("/:id", optionalProtect, getListing);
 
 router.put(
   "/:id",

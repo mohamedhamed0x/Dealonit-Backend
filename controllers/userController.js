@@ -2,6 +2,9 @@ const { validationResult } = require("express-validator");
 const User = require("../models/User");
 const Listing = require("../models/Listing");
 const { validationErrors } = require("../utils/i18n");
+const {
+  serializeListingsForViewer,
+} = require("../utils/listingPrivacy");
 
 exports.getProfile = async (req, res, next) => {
   try {
@@ -63,7 +66,10 @@ exports.getUserListings = async (req, res, next) => {
     const listings = await Listing.find(filter)
       .populate("category")
       .sort({ createdAt: -1 });
-    res.json({ success: true, data: listings });
+    res.json({
+      success: true,
+      data: serializeListingsForViewer(listings, requestingUser),
+    });
   } catch (err) {
     next(err);
   }
@@ -109,7 +115,10 @@ exports.getFavorites = async (req, res, next) => {
       }
       return true;
     });
-    res.json({ success: true, data: favorites });
+    res.json({
+      success: true,
+      data: serializeListingsForViewer(favorites, req.user),
+    });
   } catch (err) {
     next(err);
   }

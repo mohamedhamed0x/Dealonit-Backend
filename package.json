@@ -8,6 +8,7 @@
     "dev": "nodemon server.js",
     "test": "node --test",
     "seed:categories": "node scripts/seedCategories.js",
+    "seed:admin": "node scripts/seedAdmin.js",
     "lint": "eslint . || true"
   },
   "author": "",
