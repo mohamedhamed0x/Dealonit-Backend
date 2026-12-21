@@ -1,0 +1,116 @@
+const { validationResult } = require("express-validator");
+const User = require("../models/User");
+const Listing = require("../models/Listing");
+const { validationErrors } = require("../utils/i18n");
+
+exports.getProfile = async (req, res, next) => {
+  try {
+    res.json({ success: true, data: req.user });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.updateProfile = async (req, res, next) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty())
+    return res
+      .status(400)
+      .json({ success: false, errors: validationErrors(req, errors) });
+  try {
+    const allowed = ["name", "email", "phone"];
+    const updates = {};
+    for (const field of allowed) {
+      if (req.body[field] !== undefined) updates[field] = req.body[field];
+    }
+    const user = await User.findByIdAndUpdate(req.user._id, updates, {
+      new: true,
+      runValidators: true,
+    }).select("-password");
+    res.json({ success: true, data: user });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.getUserListings = async (req, res, next) => {
+  try {
+    const requestingUser = req.user || null;
+    const isOwner =
+      requestingUser &&
+      String(requestingUser._id) === String(req.params.userId);
+    const isAdmin =
+      requestingUser &&
+      String(requestingUser.role || "").trim().toLowerCase() === "admin";
+    const now = new Date();
+    const filter = {
+      userId: req.params.userId,
+      ...(isOwner || isAdmin
+        ? { status: { $nin: ["rejected", "closed"] } }
+        : {
+            status: { $nin: ["rejected", "closed"] },
+            $or: [
+              { pricingModel: { $nin: ["PREPAID", "POST_SALE_COMMISSION"] } },
+              { pricingModel: "POST_SALE_COMMISSION", status: "approved" },
+              {
+                pricingModel: "PREPAID",
+                status: "approved",
+                expiresAt: { $gt: now },
+              },
+            ],
+          }),
+    };
+    const listings = await Listing.find(filter)
+      .populate("category")
+      .sort({ createdAt: -1 });
+    res.json({ success: true, data: listings });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.toggleFavorite = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id);
+    const idx = user.favorites.findIndex(
+      (f) => f.toString() === req.params.listingId,
+    );
+    if (idx === -1) {
+      user.favorites.push(req.params.listingId);
+    } else {
+      user.favorites.splice(idx, 1);
+    }
+    await user.save();
+    res.json({ success: true, data: user.favorites });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.getFavorites = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id).populate({
+      path: "favorites",
+      populate: { path: "category" },
+    });
+    // Closed, rejected, unpaid prepaid and expired prepaid listings are not
+    // publicly visible and must not leak through a user's favorites list.
+    const now = Date.now();
+    const favorites = (user.favorites || []).filter((listing) => {
+      if (!listing) return false;
+      if (["rejected", "closed"].includes(listing.status)) return false;
+      if (listing.pricingModel === "POST_SALE_COMMISSION") {
+        return listing.status === "approved";
+      }
+      if (listing.pricingModel === "PREPAID") {
+        if (listing.status !== "approved" || !listing.expiresAt) return false;
+        const expiresAt = new Date(listing.expiresAt).getTime();
+        return !Number.isNaN(expiresAt) && expiresAt > now;
+      }
+      return true;
+    });
+    res.json({ success: true, data: favorites });
+  } catch (err) {
+    next(err);
+  }
+};
