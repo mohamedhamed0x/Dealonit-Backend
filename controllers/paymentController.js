@@ -9,6 +9,7 @@ const {
   verifyPayment: verifyPaymentService,
 } = require("../services/paymentService");
 const { translate } = require("../utils/i18n");
+const { generateCorrelationId } = require("../utils/paymentLogger");
 
 const sendPaymentError = (req, res, next, error) => {
   if (error instanceof PaymentError || error instanceof ClosureError) {
@@ -47,11 +48,15 @@ const serializeListingSummary = (listing) =>
  * Public provider callback authenticated by the v2 HMAC signature.
  */
 exports.handleMyFatoorahWebhook = async (req, res, next) => {
+  const correlationId = generateCorrelationId();
   try {
-    const result = await processWebhook({
-      body: req.body,
-      signature: req.get("myfatoorah-signature"),
-    });
+    const result = await processWebhook(
+      {
+        body: req.body,
+        signature: req.get("myfatoorah-signature"),
+      },
+      { correlationId },
+    );
     if (result.ignored) {
       return res.status(200).json({
         success: true,
@@ -82,14 +87,18 @@ exports.verifyPayment = async (req, res, next) => {
     typeof body.paymentId === "string" ? body.paymentId.trim() : "";
   const invoiceId =
     typeof body.invoiceId === "string" ? body.invoiceId.trim() : "";
+  const correlationId = generateCorrelationId();
   try {
-    const result = await verifyPaymentService({
-      listingId,
-      providerPaymentId,
-      invoiceId,
-      userId: req.user._id,
-      isAdmin: String(req.user.role || "").trim().toLowerCase() === "admin",
-    });
+    const result = await verifyPaymentService(
+      {
+        listingId,
+        providerPaymentId,
+        invoiceId,
+        userId: req.user._id,
+        isAdmin: String(req.user.role || "").trim().toLowerCase() === "admin",
+      },
+      { correlationId },
+    );
     return res.status(200).json({
       success: true,
       message: translate(

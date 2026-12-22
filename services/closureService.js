@@ -13,6 +13,14 @@ const {
   calculatePostSaleCommission,
   computePrepaidExpiryDate,
 } = require("../utils/pricing");
+const {
+  createPaymentLogger,
+  defaultPaymentLogger,
+  generateCorrelationId,
+  toFailureHttpStatus,
+  describePaymentError,
+} = require("../utils/paymentLogger");
+const { sanitizeString } = require("../utils/logger");
 
 const CLOSURE_ERROR_DEFINITIONS = Object.freeze({
   LISTING_NOT_FOUND: {
@@ -154,6 +162,8 @@ const resolveDeps = (overrides = {}) => ({
   CommissionSetting: overrides.CommissionSetting || CommissionSetting,
   env: overrides.env || process.env,
   myFatoorah: overrides.myFatoorah || null,
+  logger: overrides.logger || defaultPaymentLogger,
+  correlationId: overrides.correlationId || null,
   now: overrides.now || (() => new Date()),
   generateReference:
     overrides.generateReference ||
@@ -163,6 +173,34 @@ const resolveDeps = (overrides = {}) => ({
         .toString("hex")
         .toUpperCase()}`),
 });
+
+const resolvePaymentLogger = (deps) => {
+  if (deps.logger && deps.logger.isPaymentLogger === true) {
+    return deps.logger;
+  }
+  return createPaymentLogger({ logger: deps.logger });
+};
+
+const createOperationLog = (deps, fields = {}) => {
+  const logger = resolvePaymentLogger(deps);
+  const correlationId = fields.correlationId || deps.correlationId || generateCorrelationId();
+  return logger.child({ ...fields, correlationId });
+};
+
+const logProviderError = (log, error, context = {}) => {
+  const details = describePaymentError(error);
+  log.error("payment.provider.error", {
+    stage: "provider_request",
+    success: false,
+    errorCode: details.errorCode,
+    providerErrorCode: details.providerErrorCode,
+    errorMessage: details.errorMessage,
+    httpStatus: details.failureHttpStatus,
+    stack: error && error.stack ? error.stack : undefined,
+    ...context,
+  });
+  return details;
+};
 
 const isDuplicateKeyError = (error) =>
   Boolean(
@@ -185,8 +223,14 @@ const safeErrorMessage = (error, fallback) => {
     error && typeof error.message === "string" && error.message.trim()
       ? error.message.trim()
       : fallback;
-  return String(text).slice(0, 500);
+  return String(sanitizeString(text) || fallback).slice(0, 500);
 };
+
+const safeFailureCode = (error) =>
+  String(sanitizeString(error?.code || "PAYMENT_INIT_FAILED") || "PAYMENT_INIT_FAILED").slice(
+    0,
+    50,
+  );
 
 const serializeClosure = (doc) => {
   if (!doc) return null;
@@ -260,6 +304,10 @@ const serializePayment = (doc) => {
     trackId: raw.trackId || "",
     failureCode: raw.failureCode || "",
     failureReason: raw.failureReason || "",
+    failureHttpStatus:
+      raw.failureHttpStatus === undefined ? null : raw.failureHttpStatus,
+    correlationId: raw.correlationId || null,
+    lastFailureAt: raw.lastFailureAt || null,
     lastVerifiedAt: raw.lastVerifiedAt || null,
     webhookReceivedAt: raw.webhookReceivedAt || null,
     webhookEventReference: raw.webhookEventReference || "",
@@ -286,11 +334,19 @@ const loadOwnedActiveListing = async (deps, listingId, userId) => {
   return listing;
 };
 
-const resolvePaymentProvider = (deps) => {
+const resolvePaymentProvider = (deps, log) => {
   if (deps.myFatoorah) return deps.myFatoorah;
   try {
-    return createMyFatoorahService({ env: deps.env });
+    return createMyFatoorahService({ env: deps.env, logger: log });
   } catch (error) {
+    if (log) {
+      log.error("payment.provider.configuration_failed", {
+        stage: "provider_configuration",
+        success: false,
+        errorCode: error && error.code ? error.code : "PAYMENT_PROVIDER_ERROR",
+        errorMessage: error && error.message ? error.message : "Provider unavailable",
+      });
+    }
     if (error && error.code === "MYFATOORAH_NOT_CONFIGURED") {
       throw new ClosureError("PAYMENT_NOT_CONFIGURED", { cause: error });
     }
@@ -394,248 +450,406 @@ const initiatePostSaleCommissionClosure = async (
   options = {},
 ) => {
   const deps = resolveDeps(options);
-  const listing = await loadOwnedActiveListing(deps, listingId, userId);
-  if (listing.pricingModel !== "POST_SALE_COMMISSION") {
-    throw new ClosureError("PAYMENT_STATE_CONFLICT");
-  }
-  if (!listing.amanahAcknowledged) {
-    throw new ClosureError("AMANAH_ACKNOWLEDGEMENT_REQUIRED");
-  }
-
-  const hasSalePriceInput =
-    salePrice !== undefined &&
-    salePrice !== null &&
-    String(salePrice).trim() !== "";
-  const calculated = hasSalePriceInput
-    ? calculatePostSaleCommission(salePrice)
-    : null;
-
-  let closure = await deps.ListingClosure.findOne({ listing: listing._id });
-  let closureWasCreated = false;
-  let previousClosureStatus = null;
-  let salePriceMinor;
-  let commissionAmountMinor;
-
-  if (closure) {
-    if (
-      closure.pricingModel &&
-      closure.pricingModel !== "POST_SALE_COMMISSION"
-    ) {
-      throw new ClosureError("LISTING_ALREADY_CLOSED");
-    }
-    if (closure.closureType === "no_sale" || closure.status === "closed") {
-      throw new ClosureError("LISTING_ALREADY_CLOSED");
-    }
-    if (closure.status === "awaiting_payment") {
-      throw new ClosureError("CLOSURE_PAYMENT_PENDING");
-    }
-    if (!["payment_failed", "payment_canceled"].includes(closure.status)) {
-      throw new ClosureError("CLOSURE_PAYMENT_PENDING");
-    }
-    const snapshotSalePrice = Number(closure.actualSalePriceMinor);
-    const snapshotCommission = Number(closure.commissionAmountMinor);
-    if (
-      !Number.isSafeInteger(snapshotSalePrice) ||
-      snapshotSalePrice <= 0 ||
-      !Number.isSafeInteger(snapshotCommission) ||
-      snapshotCommission <= 0
-    ) {
+  const startedAt = Date.now();
+  const log = createOperationLog(deps, {
+    correlationId: options.correlationId,
+    listingId: String(listingId || ""),
+    userId: String(userId || ""),
+    paymentPurpose: "SALE_COMMISSION",
+    pricingModel: "POST_SALE_COMMISSION",
+  });
+  log.info("payment.request.received", {
+    stage: "request",
+    requestedPaymentType: "SALE_COMMISSION",
+    salePriceProvided:
+      salePrice !== undefined && salePrice !== null && String(salePrice).trim() !== "",
+    saleConfirmed: saleConfirmed === true,
+    language: language || null,
+  });
+  try {
+    log.info("payment.request.validation.started", {
+      stage: "validation",
+    });
+    log.info("payment.request.listing_check.started", {
+      stage: "validation",
+      check: "listing_owner_active",
+    });
+    const listing = await loadOwnedActiveListing(deps, listingId, userId);
+    log.info("payment.request.listing_check.completed", {
+      stage: "validation",
+      success: true,
+      listingStatus: listing.status || null,
+      listingPricingModel: listing.pricingModel || null,
+    });
+    if (listing.pricingModel !== "POST_SALE_COMMISSION") {
       throw new ClosureError("PAYMENT_STATE_CONFLICT");
     }
-    if (hasSalePriceInput) {
-      if (!calculated) throw new ClosureError("SALE_PRICE_INVALID");
-      if (calculated.salePriceMinor !== snapshotSalePrice) {
-        throw new ClosureError("SALE_PRICE_MISMATCH");
+    if (!listing.amanahAcknowledged) {
+      throw new ClosureError("AMANAH_ACKNOWLEDGEMENT_REQUIRED");
+    }
+
+    const hasSalePriceInput =
+      salePrice !== undefined &&
+      salePrice !== null &&
+      String(salePrice).trim() !== "";
+    const calculated = hasSalePriceInput
+      ? calculatePostSaleCommission(salePrice)
+      : null;
+    if (calculated) {
+      log.info("payment.pricing.calculated", {
+        stage: "validation",
+        amountMinor: calculated.commissionAmountMinor,
+        salePriceMinor: calculated.salePriceMinor,
+        currency: PRICING_CURRENCY,
+        commissionRatePercent: 1,
+        calculation: "post_sale_commission",
+      });
+    }
+
+    log.info("payment.closure.lookup.started", {
+      stage: "preparation",
+    });
+    let closure = await deps.ListingClosure.findOne({ listing: listing._id });
+    let closureWasCreated = false;
+    let previousClosureStatus = null;
+    let salePriceMinor;
+    let commissionAmountMinor;
+
+    if (closure) {
+      log.info("payment.closure.lookup.completed", {
+        stage: "preparation",
+        found: true,
+        closureStatus: closure.status || null,
+        closureType: closure.closureType || null,
+      });
+      if (
+        closure.pricingModel &&
+        closure.pricingModel !== "POST_SALE_COMMISSION"
+      ) {
+        throw new ClosureError("LISTING_ALREADY_CLOSED");
+      }
+      if (closure.closureType === "no_sale" || closure.status === "closed") {
+        throw new ClosureError("LISTING_ALREADY_CLOSED");
+      }
+      if (closure.status === "awaiting_payment") {
+        throw new ClosureError("CLOSURE_PAYMENT_PENDING");
+      }
+      if (!["payment_failed", "payment_canceled"].includes(closure.status)) {
+        throw new ClosureError("CLOSURE_PAYMENT_PENDING");
+      }
+      const snapshotSalePrice = Number(closure.actualSalePriceMinor);
+      const snapshotCommission = Number(closure.commissionAmountMinor);
+      if (
+        !Number.isSafeInteger(snapshotSalePrice) ||
+        snapshotSalePrice <= 0 ||
+        !Number.isSafeInteger(snapshotCommission) ||
+        snapshotCommission <= 0
+      ) {
+        throw new ClosureError("PAYMENT_STATE_CONFLICT");
+      }
+      if (hasSalePriceInput) {
+        if (!calculated) throw new ClosureError("SALE_PRICE_INVALID");
+        if (calculated.salePriceMinor !== snapshotSalePrice) {
+          throw new ClosureError("SALE_PRICE_MISMATCH");
+        }
+      }
+      salePriceMinor = snapshotSalePrice;
+      commissionAmountMinor = snapshotCommission;
+      previousClosureStatus = closure.status;
+      log.info("payment.closure.retry_eligible", {
+        stage: "preparation",
+        previousClosureStatus,
+        retry: true,
+      });
+    } else {
+      log.info("payment.closure.lookup.completed", {
+        stage: "preparation",
+        found: false,
+      });
+      if (!hasSalePriceInput) {
+        throw new ClosureError("SALE_PRICE_REQUIRED");
+      }
+      if (!calculated) {
+        throw new ClosureError("SALE_PRICE_INVALID");
+      }
+      salePriceMinor = calculated.salePriceMinor;
+      commissionAmountMinor = calculated.commissionAmountMinor;
+    }
+
+    if (saleConfirmed !== true) {
+      throw new ClosureError("SALE_CONFIRMATION_REQUIRED");
+    }
+
+    // Resolve (or fail) the payment provider before mutating closure state.
+    const provider = resolvePaymentProvider(deps, log);
+    const providerEnvironment =
+      provider.config && provider.config.environment === "production"
+        ? "production"
+        : "sandbox";
+    log.info("payment.request.validation.completed", {
+      stage: "validation",
+      success: true,
+      environment: providerEnvironment,
+    });
+    const now = deps.now();
+
+    if (closure) {
+      const claimed = await deps.ListingClosure.findOneAndUpdate(
+        {
+          _id: closure._id,
+          listing: listing._id,
+          status: { $in: ["payment_failed", "payment_canceled"] },
+        },
+        { $set: { status: "awaiting_payment", lastAttemptAt: now } },
+        { new: true },
+      );
+      if (!claimed) {
+        const latest = await deps.ListingClosure.findOne({
+          listing: listing._id,
+        });
+        throw mapExistingClosureError(latest);
+      }
+      closure = claimed;
+    } else {
+      try {
+        closure = await deps.ListingClosure.create({
+          listing: listing._id,
+          user: listing.userId,
+          closureType: "sold",
+          status: "awaiting_payment",
+          pricingModel: "POST_SALE_COMMISSION",
+          actualSalePriceMinor: salePriceMinor,
+          commissionRatePercent: 1,
+          commissionSetting: null,
+          commissionAmountMinor,
+          commissionCurrency: PRICING_CURRENCY,
+          commissionVersion: null,
+          lastAttemptAt: now,
+          closedAt: null,
+        });
+        closureWasCreated = true;
+      } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
+        const existing = await deps.ListingClosure.findOne({
+          listing: listing._id,
+        });
+        throw mapExistingClosureError(existing);
       }
     }
-    salePriceMinor = snapshotSalePrice;
-    commissionAmountMinor = snapshotCommission;
-    previousClosureStatus = closure.status;
-  } else {
-    if (!hasSalePriceInput) {
-      throw new ClosureError("SALE_PRICE_REQUIRED");
-    }
-    if (!calculated) {
-      throw new ClosureError("SALE_PRICE_INVALID");
-    }
-    salePriceMinor = calculated.salePriceMinor;
-    commissionAmountMinor = calculated.commissionAmountMinor;
-  }
 
-  if (saleConfirmed !== true) {
-    throw new ClosureError("SALE_CONFIRMATION_REQUIRED");
-  }
-
-  // Resolve (or fail) the payment provider before mutating closure state.
-  const provider = resolvePaymentProvider(deps);
-  const providerEnvironment =
-    provider.config && provider.config.environment === "production"
-      ? "production"
-      : "sandbox";
-  const now = deps.now();
-
-  if (closure) {
-    const claimed = await deps.ListingClosure.findOneAndUpdate(
-      {
-        _id: closure._id,
-        listing: listing._id,
-        status: { $in: ["payment_failed", "payment_canceled"] },
-      },
-      { $set: { status: "awaiting_payment", lastAttemptAt: now } },
-      { new: true },
-    );
-    if (!claimed) {
-      const latest = await deps.ListingClosure.findOne({
-        listing: listing._id,
-      });
-      throw mapExistingClosureError(latest);
-    }
-    closure = claimed;
-  } else {
-    try {
-      closure = await deps.ListingClosure.create({
-        listing: listing._id,
-        user: listing.userId,
-        closureType: "sold",
-        status: "awaiting_payment",
-        pricingModel: "POST_SALE_COMMISSION",
-        actualSalePriceMinor: salePriceMinor,
-        commissionRatePercent: 1,
-        commissionSetting: null,
-        commissionAmountMinor,
-        commissionCurrency: PRICING_CURRENCY,
-        commissionVersion: null,
-        lastAttemptAt: now,
-        closedAt: null,
-      });
-      closureWasCreated = true;
-    } catch (error) {
-      if (!isDuplicateKeyError(error)) throw error;
-      const existing = await deps.ListingClosure.findOne({
-        listing: listing._id,
-      });
-      throw mapExistingClosureError(existing);
-    }
-  }
-
-  const snapshotSalePrice = Number(closure.actualSalePriceMinor);
-  const snapshotCommission = Number(closure.commissionAmountMinor);
-  const snapshotCurrency = closure.commissionCurrency || PRICING_CURRENCY;
-  const internalReference = deps.generateReference();
-
-  let payment;
-  try {
-    payment = await deps.Payment.create({
-      user: listing.userId,
-      listing: listing._id,
-      closure: closure._id,
-      paymentPurpose: "SALE_COMMISSION",
-      pricingModel: "POST_SALE_COMMISSION",
-      activeAttempt: true,
+    const snapshotSalePrice = Number(closure.actualSalePriceMinor);
+    const snapshotCommission = Number(closure.commissionAmountMinor);
+    const snapshotCurrency = closure.commissionCurrency || PRICING_CURRENCY;
+    const internalReference = deps.generateReference();
+    const attemptLog = log.child({
+      closureId: closure._id ? String(closure._id) : null,
       internalReference,
-      provider: "myfatoorah",
       environment: providerEnvironment,
       amountMinor: snapshotCommission,
       currency: snapshotCurrency,
-      status: "initiated",
-      salePriceMinor: snapshotSalePrice,
-      commissionRatePercent: 1,
-      commissionAmountMinor: snapshotCommission,
     });
-  } catch (error) {
-    if (closureWasCreated) {
-      await deps.ListingClosure.deleteOne({
-        _id: closure._id,
-        status: "awaiting_payment",
-      }).catch(() => {});
-    } else if (previousClosureStatus) {
-      await deps.ListingClosure.findOneAndUpdate(
-        { _id: closure._id, status: "awaiting_payment" },
-        { $set: { status: previousClosureStatus } },
+    attemptLog.info("payment.reference.generated", {
+      stage: "preparation",
+      internalReference,
+    });
+
+    let payment;
+    try {
+      payment = await deps.Payment.create({
+        user: listing.userId,
+        listing: listing._id,
+        closure: closure._id,
+        paymentPurpose: "SALE_COMMISSION",
+        pricingModel: "POST_SALE_COMMISSION",
+        activeAttempt: true,
+        internalReference,
+        provider: "myfatoorah",
+        environment: providerEnvironment,
+        amountMinor: snapshotCommission,
+        currency: snapshotCurrency,
+        status: "initiated",
+        correlationId: log.correlationId,
+        salePriceMinor: snapshotSalePrice,
+        commissionRatePercent: 1,
+        commissionAmountMinor: snapshotCommission,
+      });
+      attemptLog.info("payment.record.saved", {
+        stage: "preparation",
+        paymentId: payment._id ? String(payment._id) : null,
+        statusBefore: null,
+        statusAfter: payment.status || "initiated",
+        success: true,
+      });
+      attemptLog.info("payment.attempt.created", {
+        stage: "preparation",
+        paymentId: payment._id ? String(payment._id) : null,
+        attemptStatus: payment.status || "initiated",
+        retry: Boolean(previousClosureStatus),
+      });
+    } catch (error) {
+      if (closureWasCreated) {
+        await deps.ListingClosure.deleteOne({
+          _id: closure._id,
+          status: "awaiting_payment",
+        }).catch(() => {});
+      } else if (previousClosureStatus) {
+        await deps.ListingClosure.findOneAndUpdate(
+          { _id: closure._id, status: "awaiting_payment" },
+          { $set: { status: previousClosureStatus } },
+          { new: true },
+        ).catch(() => {});
+      }
+      throw error;
+    }
+
+    closure.lastPayment = payment._id;
+    try {
+      const withPayment = await deps.ListingClosure.findOneAndUpdate(
+        { _id: closure._id },
+        { $set: { lastPayment: payment._id } },
+        { new: true },
+      );
+      if (withPayment) closure = withPayment;
+    } catch {
+      // Payment.closure remains the authoritative link even if this pointer fails.
+    }
+
+    const customerName =
+      String(payer.name || "").trim() ||
+      String(listing.title || "").trim() ||
+      "DealOnIt User";
+
+    try {
+      const invoice = await provider.createPayment({
+        amountMinor: snapshotCommission,
+        customerName,
+        customerEmail: payer.email || undefined,
+        customerReference: internalReference,
+        language,
+        userDefinedField: internalReference,
+      });
+      const verifiedAt = deps.now();
+      const updatedPayment = await deps.Payment.findOneAndUpdate(
+        { _id: payment._id, status: "initiated" },
+        {
+          $set: {
+            status: "pending",
+            invoiceId: invoice.invoiceId,
+            invoiceUrl: invoice.invoiceUrl,
+            lastVerifiedAt: verifiedAt,
+          },
+        },
+        { new: true },
+      );
+      const finalPayment =
+        updatedPayment || (await deps.Payment.findById(payment._id)) || payment;
+      attemptLog.info("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: "initiated",
+        newStatus: finalPayment.status || "pending",
+        reason: "payment_link_created",
+        source: "api_response",
+      });
+      attemptLog.info("payment.initiation.succeeded", {
+        stage: "final_outcome",
+        paymentId: payment._id ? String(payment._id) : null,
+        finalStatus: finalPayment.status || "pending",
+        success: true,
+        durationMs: Date.now() - startedAt,
+      });
+      closure.lastPayment = finalPayment._id;
+      return {
+        closure,
+        payment: finalPayment,
+        listing,
+        invoiceUrl: invoice.invoiceUrl,
+        paymentRequired: true,
+      };
+    } catch (error) {
+      const failedAt = deps.now();
+      const failureCode = safeFailureCode(error);
+      const failureReason = safeErrorMessage(error, "Payment initiation failed");
+      const failureHttpStatus = toFailureHttpStatus(error?.status);
+      const errorDetails = logProviderError(attemptLog, error, {
+        paymentId: payment._id ? String(payment._id) : null,
+      });
+      await deps.Payment.findOneAndUpdate(
+        { _id: payment._id, status: { $in: ["initiated", "pending"] } },
+        {
+          $set: {
+            status: "failed",
+            activeAttempt: false,
+            failedAt,
+            lastVerifiedAt: failedAt,
+            failureCode,
+            failureReason,
+            failureHttpStatus,
+            lastFailureAt: failedAt,
+          },
+        },
         { new: true },
       ).catch(() => {});
+      attemptLog.error("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: "initiated",
+        newStatus: "failed",
+        reason: failureReason,
+        source: "api_response",
+        success: false,
+        errorCode: errorDetails.errorCode,
+        httpStatus: failureHttpStatus,
+      });
+      const failedClosure = await deps.ListingClosure.findOneAndUpdate(
+        { _id: closure._id, status: "awaiting_payment" },
+        { $set: { status: "payment_failed" } },
+        { new: true },
+      ).catch(() => null);
+      if (failedClosure) closure = failedClosure;
+      else closure.status = "payment_failed";
+      const closureError = new ClosureError("PAYMENT_INIT_FAILED", {
+        cause: error,
+      });
+      attemptLog.error("payment.initiation.failed", {
+        stage: "final_outcome",
+        paymentId: payment._id ? String(payment._id) : null,
+        finalStatus: "failed",
+        success: false,
+        durationMs: Date.now() - startedAt,
+        errorCode: errorDetails.errorCode,
+        publicErrorCode: closureError.code,
+        errorMessage: errorDetails.errorMessage,
+        httpStatus: failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
+      throw closureError;
+    }
+  } catch (error) {
+    // Validation / preparation failures (provider failures already logged
+    // their final outcome above to avoid duplicate entries).
+    if (!(error instanceof ClosureError && error.code === "PAYMENT_INIT_FAILED")) {
+      const details = describePaymentError(error);
+      log.error("payment.request.validation.failed", {
+        stage: "validation",
+        success: false,
+        errorCode: error && error.code ? error.code : details.errorCode,
+        errorMessage: error && error.message ? error.message : details.errorMessage,
+        httpStatus: details.failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
+      log.error("payment.initiation.failed", {
+        stage: "final_outcome",
+        finalStatus: "failed",
+        success: false,
+        durationMs: Date.now() - startedAt,
+        errorCode: error && error.code ? error.code : details.errorCode,
+        errorMessage: error && error.message ? error.message : details.errorMessage,
+        httpStatus: details.failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
     }
     throw error;
-  }
-
-  closure.lastPayment = payment._id;
-  try {
-    const withPayment = await deps.ListingClosure.findOneAndUpdate(
-      { _id: closure._id },
-      { $set: { lastPayment: payment._id } },
-      { new: true },
-    );
-    if (withPayment) closure = withPayment;
-  } catch {
-    // Payment.closure remains the authoritative link even if this pointer fails.
-  }
-
-  const customerName =
-    String(payer.name || "").trim() ||
-    String(listing.title || "").trim() ||
-    "DealOnIt User";
-
-  try {
-    const invoice = await provider.createPayment({
-      amountMinor: snapshotCommission,
-      customerName,
-      customerEmail: payer.email || undefined,
-      customerReference: internalReference,
-      language,
-      userDefinedField: internalReference,
-    });
-    const verifiedAt = deps.now();
-    const updatedPayment = await deps.Payment.findOneAndUpdate(
-      { _id: payment._id, status: "initiated" },
-      {
-        $set: {
-          status: "pending",
-          invoiceId: invoice.invoiceId,
-          invoiceUrl: invoice.invoiceUrl,
-          lastVerifiedAt: verifiedAt,
-        },
-      },
-      { new: true },
-    );
-    const finalPayment =
-      updatedPayment || (await deps.Payment.findById(payment._id)) || payment;
-    closure.lastPayment = finalPayment._id;
-    return {
-      closure,
-      payment: finalPayment,
-      listing,
-      invoiceUrl: invoice.invoiceUrl,
-      paymentRequired: true,
-    };
-  } catch (error) {
-    const failedAt = deps.now();
-    const failureCode = String(error?.code || "PAYMENT_INIT_FAILED").slice(
-      0,
-      50,
-    );
-    const failureReason = safeErrorMessage(error, "Payment initiation failed");
-    await deps.Payment.findOneAndUpdate(
-      { _id: payment._id, status: { $in: ["initiated", "pending"] } },
-      {
-        $set: {
-          status: "failed",
-          activeAttempt: false,
-          failedAt,
-          lastVerifiedAt: failedAt,
-          failureCode,
-          failureReason,
-        },
-      },
-      { new: true },
-    ).catch(() => {});
-    const failedClosure = await deps.ListingClosure.findOneAndUpdate(
-      { _id: closure._id, status: "awaiting_payment" },
-      { $set: { status: "payment_failed" } },
-      { new: true },
-    ).catch(() => null);
-    if (failedClosure) closure = failedClosure;
-    else closure.status = "payment_failed";
-    throw new ClosureError("PAYMENT_INIT_FAILED", { cause: error });
   }
 };
 
@@ -672,172 +886,360 @@ const initiatePrepaidPayment = async (
   options = {},
 ) => {
   const deps = resolveDeps(options);
-  const listing = await deps.Listing.findById(listingId);
-  if (!listing) throw new ClosureError("LISTING_NOT_FOUND");
-  if (String(listing.userId) !== String(userId)) {
-    throw new ClosureError("NOT_OWNER");
-  }
-  if (listing.pricingModel !== "PREPAID") {
-    throw new ClosureError("NOT_PREPAID_LISTING");
-  }
-  if (listing.status === "closed") {
-    throw new ClosureError("LISTING_ALREADY_CLOSED");
-  }
-  if (listing.status === "approved" || listing.activatedAt) {
-    throw new ClosureError("PREPAID_ALREADY_ACTIVATED");
-  }
-  if (listing.status !== "pending") {
-    throw new ClosureError("LISTING_NOT_ACTIVE");
-  }
-
-  const now = deps.now();
-  const activeQuery = {
-    listing: listing._id,
+  const startedAt = Date.now();
+  const log = createOperationLog(deps, {
+    correlationId: options.correlationId,
+    listingId: String(listingId || ""),
+    userId: String(userId || ""),
     paymentPurpose: "LISTING_ACTIVATION",
-    activeAttempt: true,
-  };
-  const active = await deps.Payment.findOne(activeQuery).sort({
-    createdAt: -1,
+    pricingModel: "PREPAID",
   });
-  if (active) {
-    if (
-      active.status === "pending" &&
-      active.invoiceId &&
-      active.invoiceUrl
-    ) {
-      return {
-        listing,
-        payment: active,
-        closure: null,
-        invoiceUrl: active.invoiceUrl,
-        reused: true,
-      };
-    }
-    if (active.status === "paid") {
-      throw new ClosureError("PAYMENT_STATE_CONFLICT");
-    }
-    // Release a stale unsettled attempt so it can be retried safely. Failed
-    // payment records are preserved for audit.
-    await deps.Payment.findOneAndUpdate(
-      { _id: active._id, activeAttempt: true, status: { $ne: "paid" } },
-      {
-        $set: {
-          status: "failed",
-          activeAttempt: false,
-          failedAt: now,
-          lastVerifiedAt: now,
-          failureCode: "STALE_ATTEMPT",
-          failureReason: "Previous payment attempt did not finish",
-        },
-      },
-      { new: true },
-    );
-  }
-
-  const provider = resolvePaymentProvider(deps);
-  const providerEnvironment =
-    provider.config && provider.config.environment === "production"
-      ? "production"
-      : "sandbox";
-  const snapshot = resolvePrepaidSnapshot(listing);
-  const internalReference = deps.generateReference();
-
-  let payment;
+  log.info("payment.request.received", {
+    stage: "request",
+    requestedPaymentType: "LISTING_ACTIVATION",
+    language: language || null,
+  });
   try {
-    payment = await deps.Payment.create({
-      user: listing.userId,
-      listing: listing._id,
-      closure: null,
-      paymentPurpose: "LISTING_ACTIVATION",
-      pricingModel: "PREPAID",
-      activeAttempt: true,
-      internalReference,
-      provider: "myfatoorah",
-      environment: providerEnvironment,
-      amountMinor: snapshot.totalAmountMinor,
-      currency: snapshot.currency || PRICING_CURRENCY,
-      status: "initiated",
-      baseAmountMinor: snapshot.baseAmountMinor,
-      vatRatePercent: snapshot.vatRatePercent,
-      vatAmountMinor: snapshot.vatAmountMinor,
+    log.info("payment.request.validation.started", { stage: "validation" });
+    log.info("payment.request.listing_check.started", {
+      stage: "validation",
+      check: "listing_owner_pending_prepaid",
     });
-  } catch (error) {
-    if (isDuplicateKeyError(error)) {
-      const existing = await deps.Payment.findOne(activeQuery).sort({
-        createdAt: -1,
-      });
-      if (existing && existing.invoiceId && existing.invoiceUrl) {
+    const listing = await deps.Listing.findById(listingId);
+    if (!listing) throw new ClosureError("LISTING_NOT_FOUND");
+    if (String(listing.userId) !== String(userId)) {
+      throw new ClosureError("NOT_OWNER");
+    }
+    if (listing.pricingModel !== "PREPAID") {
+      throw new ClosureError("NOT_PREPAID_LISTING");
+    }
+    if (listing.status === "closed") {
+      throw new ClosureError("LISTING_ALREADY_CLOSED");
+    }
+    if (listing.status === "approved" || listing.activatedAt) {
+      throw new ClosureError("PREPAID_ALREADY_ACTIVATED");
+    }
+    if (listing.status !== "pending") {
+      throw new ClosureError("LISTING_NOT_ACTIVE");
+    }
+    log.info("payment.request.listing_check.completed", {
+      stage: "validation",
+      success: true,
+      listingStatus: listing.status || null,
+      listingPricingModel: listing.pricingModel || null,
+    });
+
+    const now = deps.now();
+    const activeQuery = {
+      listing: listing._id,
+      paymentPurpose: "LISTING_ACTIVATION",
+      activeAttempt: true,
+    };
+    log.info("payment.pending_attempt.lookup.started", {
+      stage: "preparation",
+    });
+    const active = await deps.Payment.findOne(activeQuery).sort({
+      createdAt: -1,
+    });
+    log.info("payment.pending_attempt.lookup.completed", {
+      stage: "preparation",
+      found: Boolean(active),
+      existingPaymentStatus: active ? active.status || null : null,
+      existingPaymentId: active && active._id ? String(active._id) : null,
+    });
+    if (active) {
+      if (
+        active.status === "pending" &&
+        active.invoiceId &&
+        active.invoiceUrl
+      ) {
+        log.info("payment.attempt.reused", {
+          stage: "preparation",
+          paymentId: String(active._id),
+          internalReference: active.internalReference || null,
+          reused: true,
+          status: active.status,
+        });
+        log.info("payment.initiation.succeeded", {
+          stage: "final_outcome",
+          paymentId: String(active._id),
+          internalReference: active.internalReference || null,
+          finalStatus: active.status,
+          reused: true,
+          success: true,
+          durationMs: Date.now() - startedAt,
+        });
         return {
           listing,
-          payment: existing,
+          payment: active,
           closure: null,
-          invoiceUrl: existing.invoiceUrl,
+          invoiceUrl: active.invoiceUrl,
           reused: true,
         };
       }
-      throw new ClosureError("PAYMENT_STATE_CONFLICT");
+      if (active.status === "paid") {
+        throw new ClosureError("PAYMENT_STATE_CONFLICT");
+      }
+      // Release a stale unsettled attempt so it can be retried safely. Failed
+      // payment records are preserved for audit.
+      log.warn("payment.attempt.stale_detected", {
+        stage: "preparation",
+        paymentId: String(active._id),
+        previousStatus: active.status || null,
+      });
+      await deps.Payment.findOneAndUpdate(
+        { _id: active._id, activeAttempt: true, status: { $ne: "paid" } },
+        {
+          $set: {
+            status: "failed",
+            activeAttempt: false,
+            failedAt: now,
+            lastVerifiedAt: now,
+            failureCode: "STALE_ATTEMPT",
+            failureReason: "Previous payment attempt did not finish",
+            lastFailureAt: now,
+          },
+        },
+        { new: true },
+      );
+      log.warn("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: String(active._id),
+        previousStatus: active.status || null,
+        newStatus: "failed",
+        reason: "Previous payment attempt did not finish",
+        source: "internal_process",
+      });
+    }
+
+    const provider = resolvePaymentProvider(deps, log);
+    const providerEnvironment =
+      provider.config && provider.config.environment === "production"
+        ? "production"
+        : "sandbox";
+    const snapshot = resolvePrepaidSnapshot(listing);
+    log.info("payment.pricing.calculated", {
+      stage: "validation",
+      amountMinor: snapshot.totalAmountMinor,
+      baseAmountMinor: snapshot.baseAmountMinor,
+      vatRatePercent: snapshot.vatRatePercent,
+      vatAmountMinor: snapshot.vatAmountMinor,
+      currency: snapshot.currency || PRICING_CURRENCY,
+      calculation: "prepaid_plus_vat",
+      environment: providerEnvironment,
+    });
+    log.info("payment.request.validation.completed", {
+      stage: "validation",
+      success: true,
+      environment: providerEnvironment,
+      listPricingValidated: true,
+    });
+    const internalReference = deps.generateReference();
+    const attemptLog = log.child({
+      internalReference,
+      environment: providerEnvironment,
+      amountMinor: snapshot.totalAmountMinor,
+      currency: snapshot.currency || PRICING_CURRENCY,
+    });
+    attemptLog.info("payment.reference.generated", {
+      stage: "preparation",
+      internalReference,
+    });
+
+    let payment;
+    try {
+      payment = await deps.Payment.create({
+        user: listing.userId,
+        listing: listing._id,
+        closure: null,
+        paymentPurpose: "LISTING_ACTIVATION",
+        pricingModel: "PREPAID",
+        activeAttempt: true,
+        internalReference,
+        provider: "myfatoorah",
+        environment: providerEnvironment,
+        amountMinor: snapshot.totalAmountMinor,
+        currency: snapshot.currency || PRICING_CURRENCY,
+        status: "initiated",
+        correlationId: log.correlationId,
+        baseAmountMinor: snapshot.baseAmountMinor,
+        vatRatePercent: snapshot.vatRatePercent,
+        vatAmountMinor: snapshot.vatAmountMinor,
+      });
+      attemptLog.info("payment.record.saved", {
+        stage: "preparation",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: null,
+        newStatus: payment.status || "initiated",
+        success: true,
+      });
+      attemptLog.info("payment.attempt.created", {
+        stage: "preparation",
+        paymentId: payment._id ? String(payment._id) : null,
+        attemptStatus: payment.status || "initiated",
+      });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        const existing = await deps.Payment.findOne(activeQuery).sort({
+          createdAt: -1,
+        });
+        if (existing && existing.invoiceId && existing.invoiceUrl) {
+          log.info("payment.attempt.reused", {
+            stage: "preparation",
+            paymentId: String(existing._id),
+            internalReference: existing.internalReference || null,
+            reused: true,
+            status: existing.status || null,
+            reason: "duplicate_active_attempt",
+          });
+          log.info("payment.initiation.succeeded", {
+            stage: "final_outcome",
+            paymentId: String(existing._id),
+            internalReference: existing.internalReference || null,
+            finalStatus: existing.status || null,
+            reused: true,
+            success: true,
+            durationMs: Date.now() - startedAt,
+          });
+          return {
+            listing,
+            payment: existing,
+            closure: null,
+            invoiceUrl: existing.invoiceUrl,
+            reused: true,
+          };
+        }
+        throw new ClosureError("PAYMENT_STATE_CONFLICT");
+      }
+      throw error;
+    }
+
+    const customerName =
+      String(payer.name || "").trim() ||
+      String(listing.title || "").trim() ||
+      "DealOnIt User";
+
+    try {
+      const invoice = await provider.createPayment({
+        amountMinor: snapshot.totalAmountMinor,
+        customerName,
+        customerEmail: payer.email || undefined,
+        customerReference: internalReference,
+        language,
+        userDefinedField: internalReference,
+      });
+      const verifiedAt = deps.now();
+      const updatedPayment = await deps.Payment.findOneAndUpdate(
+        { _id: payment._id, status: "initiated" },
+        {
+          $set: {
+            status: "pending",
+            invoiceId: invoice.invoiceId,
+            invoiceUrl: invoice.invoiceUrl,
+            lastVerifiedAt: verifiedAt,
+          },
+        },
+        { new: true },
+      );
+      const finalPayment =
+        updatedPayment || (await deps.Payment.findById(payment._id)) || payment;
+      attemptLog.info("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: "initiated",
+        newStatus: finalPayment.status || "pending",
+        reason: "payment_link_created",
+        source: "api_response",
+      });
+      attemptLog.info("payment.initiation.succeeded", {
+        stage: "final_outcome",
+        paymentId: payment._id ? String(payment._id) : null,
+        finalStatus: finalPayment.status || "pending",
+        success: true,
+        durationMs: Date.now() - startedAt,
+      });
+      return {
+        listing,
+        payment: finalPayment,
+        closure: null,
+        invoiceUrl: invoice.invoiceUrl,
+        reused: false,
+      };
+    } catch (error) {
+      const failedAt = deps.now();
+      const failureCode = safeFailureCode(error);
+      const failureReason = safeErrorMessage(error, "Payment initiation failed");
+      const failureHttpStatus = toFailureHttpStatus(error?.status);
+      const errorDetails = logProviderError(attemptLog, error, {
+        paymentId: payment._id ? String(payment._id) : null,
+      });
+      await deps.Payment.findOneAndUpdate(
+        { _id: payment._id, status: { $in: ["initiated", "pending"] } },
+        {
+          $set: {
+            status: "failed",
+            activeAttempt: false,
+            failedAt,
+            lastVerifiedAt: failedAt,
+            failureCode,
+            failureReason,
+            failureHttpStatus,
+            lastFailureAt: failedAt,
+          },
+        },
+        { new: true },
+      ).catch(() => {});
+      attemptLog.error("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: "initiated",
+        newStatus: "failed",
+        reason: failureReason,
+        source: "api_response",
+        success: false,
+        errorCode: errorDetails.errorCode,
+        httpStatus: failureHttpStatus,
+      });
+      const closureError = new ClosureError("PAYMENT_INIT_FAILED", {
+        cause: error,
+      });
+      attemptLog.error("payment.initiation.failed", {
+        stage: "final_outcome",
+        paymentId: payment._id ? String(payment._id) : null,
+        finalStatus: "failed",
+        success: false,
+        durationMs: Date.now() - startedAt,
+        errorCode: errorDetails.errorCode,
+        publicErrorCode: closureError.code,
+        errorMessage: errorDetails.errorMessage,
+        httpStatus: failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
+      throw closureError;
+    }
+  } catch (error) {
+    if (!(error instanceof ClosureError && error.code === "PAYMENT_INIT_FAILED")) {
+      const details = describePaymentError(error);
+      log.error("payment.request.validation.failed", {
+        stage: "validation",
+        success: false,
+        errorCode: error && error.code ? error.code : details.errorCode,
+        errorMessage: error && error.message ? error.message : details.errorMessage,
+        httpStatus: details.failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
+      log.error("payment.initiation.failed", {
+        stage: "final_outcome",
+        finalStatus: "failed",
+        success: false,
+        durationMs: Date.now() - startedAt,
+        errorCode: error && error.code ? error.code : details.errorCode,
+        errorMessage: error && error.message ? error.message : details.errorMessage,
+        httpStatus: details.failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
     }
     throw error;
-  }
-
-  const customerName =
-    String(payer.name || "").trim() ||
-    String(listing.title || "").trim() ||
-    "DealOnIt User";
-
-  try {
-    const invoice = await provider.createPayment({
-      amountMinor: snapshot.totalAmountMinor,
-      customerName,
-      customerEmail: payer.email || undefined,
-      customerReference: internalReference,
-      language,
-      userDefinedField: internalReference,
-    });
-    const verifiedAt = deps.now();
-    const updatedPayment = await deps.Payment.findOneAndUpdate(
-      { _id: payment._id, status: "initiated" },
-      {
-        $set: {
-          status: "pending",
-          invoiceId: invoice.invoiceId,
-          invoiceUrl: invoice.invoiceUrl,
-          lastVerifiedAt: verifiedAt,
-        },
-      },
-      { new: true },
-    );
-    const finalPayment =
-      updatedPayment || (await deps.Payment.findById(payment._id)) || payment;
-    return {
-      listing,
-      payment: finalPayment,
-      closure: null,
-      invoiceUrl: invoice.invoiceUrl,
-      reused: false,
-    };
-  } catch (error) {
-    const failedAt = deps.now();
-    const failureCode = String(error?.code || "PAYMENT_INIT_FAILED").slice(
-      0,
-      50,
-    );
-    const failureReason = safeErrorMessage(error, "Payment initiation failed");
-    await deps.Payment.findOneAndUpdate(
-      { _id: payment._id, status: { $in: ["initiated", "pending"] } },
-      {
-        $set: {
-          status: "failed",
-          activeAttempt: false,
-          failedAt,
-          lastVerifiedAt: failedAt,
-          failureCode,
-          failureReason,
-        },
-      },
-      { new: true },
-    ).catch(() => {});
-    throw new ClosureError("PAYMENT_INIT_FAILED", { cause: error });
   }
 };
 
@@ -852,209 +1254,380 @@ const initiateSaleClosure = async (
   options = {},
 ) => {
   const deps = resolveDeps(options);
-  const listing = await loadOwnedActiveListing(deps, listingId, userId);
+  const startedAt = Date.now();
+  const log = createOperationLog(deps, {
+    correlationId: options.correlationId,
+    listingId: String(listingId || ""),
+    userId: String(userId || ""),
+    paymentPurpose: "SALE_COMMISSION",
+  });
+  log.info("payment.request.received", {
+    stage: "request",
+    requestedPaymentType: "SALE_COMMISSION",
+    salePriceProvided:
+      salePrice !== undefined && salePrice !== null && String(salePrice).trim() !== "",
+    saleConfirmed: saleConfirmed === true,
+    language: language || null,
+  });
 
-  if (listing.pricingModel === "PREPAID") {
-    const closed = await closeListingWithoutPayment(
-      { listingId, userId, closureType: "sold" },
-      options,
-    );
-    return { ...closed, payment: null, paymentRequired: false };
-  }
-  if (listing.pricingModel === "POST_SALE_COMMISSION") {
-    return initiatePostSaleCommissionClosure(
-      { listingId, userId, language, payer, salePrice, saleConfirmed },
-      options,
-    );
-  }
-
-  const commission = await deps.CommissionSetting.findOne({
-    isActive: true,
-  }).sort({ version: -1 });
-  if (!commission) {
-    throw new ClosureError("COMMISSION_NOT_CONFIGURED");
-  }
-  const commissionAmountMinor = Number(commission.amountMinor);
-  const commissionCurrency = commission.currency || "SAR";
-  if (
-    !Number.isSafeInteger(commissionAmountMinor) ||
-    commissionAmountMinor <= 0 ||
-    commissionCurrency !== "SAR"
-  ) {
-    throw new ClosureError("COMMISSION_NOT_CONFIGURED");
-  }
-
-  // Resolve (or fail) the payment provider before mutating closure state.
-  const provider = resolvePaymentProvider(deps);
-  const providerEnvironment =
-    provider.config && provider.config.environment === "production"
-      ? "production"
-      : "sandbox";
-
-  const now = deps.now();
-  let closure = await deps.ListingClosure.findOne({ listing: listing._id });
-  let closureWasCreated = false;
-  let previousClosureStatus = null;
-
-  if (closure) {
-    if (closure.closureType === "no_sale" || closure.status === "closed") {
-      throw new ClosureError("LISTING_ALREADY_CLOSED");
-    }
-    if (closure.status === "awaiting_payment") {
-      throw new ClosureError("CLOSURE_PAYMENT_PENDING");
-    }
-    if (!["payment_failed", "payment_canceled"].includes(closure.status)) {
-      throw new ClosureError("CLOSURE_PAYMENT_PENDING");
-    }
-    previousClosureStatus = closure.status;
-    const claimed = await deps.ListingClosure.findOneAndUpdate(
-      {
-        _id: closure._id,
-        listing: listing._id,
-        status: { $in: ["payment_failed", "payment_canceled"] },
-      },
-      { $set: { status: "awaiting_payment", lastAttemptAt: now } },
-      { new: true },
-    );
-    if (!claimed) {
-      const latest = await deps.ListingClosure.findOne({
-        listing: listing._id,
-      });
-      throw mapExistingClosureError(latest);
-    }
-    closure = claimed;
-  } else {
-    try {
-      closure = await deps.ListingClosure.create({
-        listing: listing._id,
-        user: listing.userId,
-        closureType: "sold",
-        status: "awaiting_payment",
-        commissionSetting: commission._id,
-        commissionAmountMinor,
-        commissionCurrency,
-        commissionVersion: commission.version,
-        lastAttemptAt: now,
-        closedAt: null,
-      });
-      closureWasCreated = true;
-    } catch (error) {
-      if (!isDuplicateKeyError(error)) throw error;
-      const existing = await deps.ListingClosure.findOne({
-        listing: listing._id,
-      });
-      throw mapExistingClosureError(existing);
-    }
-  }
-
-  // The snapshot stored on the closure is authoritative for all attempts.
-  const snapshotAmountMinor = closure.commissionAmountMinor;
-  const snapshotCurrency = closure.commissionCurrency || "SAR";
-  const internalReference = deps.generateReference();
-
-  let payment;
+  let delegated = false;
   try {
-    payment = await deps.Payment.create({
-      user: listing.userId,
-      listing: listing._id,
-      closure: closure._id,
+    log.info("payment.request.validation.started", { stage: "validation" });
+    log.info("payment.request.listing_check.started", {
+      stage: "validation",
+      check: "listing_owner_active",
+    });
+    const listing = await loadOwnedActiveListing(deps, listingId, userId);
+    log.info("payment.request.listing_check.completed", {
+      stage: "validation",
+      success: true,
+      listingStatus: listing.status || null,
+      listingPricingModel: listing.pricingModel || null,
+    });
+
+    if (listing.pricingModel === "PREPAID") {
+      log.info("payment.closure.no_payment_required", {
+        stage: "closure",
+        pricingModel: "PREPAID",
+        reason: "prepaid_listing_already_paid",
+      });
+      const closed = await closeListingWithoutPayment(
+        { listingId, userId, closureType: "sold" },
+        options,
+      );
+      log.info("payment.initiation.succeeded", {
+        stage: "final_outcome",
+        finalStatus: "closed",
+        success: true,
+        paymentRequired: false,
+        durationMs: Date.now() - startedAt,
+      });
+      return { ...closed, payment: null, paymentRequired: false };
+    }
+    if (listing.pricingModel === "POST_SALE_COMMISSION") {
+      delegated = true;
+      return await initiatePostSaleCommissionClosure(
+        { listingId, userId, language, payer, salePrice, saleConfirmed },
+        { ...options, correlationId: log.correlationId },
+      );
+    }
+
+    log.info("payment.request.pricing_validation.started", {
+      stage: "validation",
+      pricingModel: listing.pricingModel || "LEGACY_COMMISSION",
+    });
+    const commission = await deps.CommissionSetting.findOne({
+      isActive: true,
+    }).sort({ version: -1 });
+    if (!commission) {
+      throw new ClosureError("COMMISSION_NOT_CONFIGURED");
+    }
+    const commissionAmountMinor = Number(commission.amountMinor);
+    const commissionCurrency = commission.currency || "SAR";
+    if (
+      !Number.isSafeInteger(commissionAmountMinor) ||
+      commissionAmountMinor <= 0 ||
+      commissionCurrency !== "SAR"
+    ) {
+      throw new ClosureError("COMMISSION_NOT_CONFIGURED");
+    }
+    log.info("payment.pricing.calculated", {
+      stage: "validation",
+      amountMinor: commissionAmountMinor,
+      currency: commissionCurrency,
+      commissionVersion: commission.version ?? null,
+      calculation: "commission_snapshot",
+    });
+
+    // Resolve (or fail) the payment provider before mutating closure state.
+    const provider = resolvePaymentProvider(deps, log);
+    const providerEnvironment =
+      provider.config && provider.config.environment === "production"
+        ? "production"
+        : "sandbox";
+    log.info("payment.request.validation.completed", {
+      stage: "validation",
+      success: true,
+      environment: providerEnvironment,
+      pricingModel: listing.pricingModel || "LEGACY_COMMISSION",
+    });
+
+    const now = deps.now();
+    log.info("payment.closure.lookup.started", { stage: "preparation" });
+    let closure = await deps.ListingClosure.findOne({ listing: listing._id });
+    let closureWasCreated = false;
+    let previousClosureStatus = null;
+
+    if (closure) {
+      log.info("payment.closure.lookup.completed", {
+        stage: "preparation",
+        found: true,
+        closureStatus: closure.status || null,
+        closureType: closure.closureType || null,
+      });
+      if (closure.closureType === "no_sale" || closure.status === "closed") {
+        throw new ClosureError("LISTING_ALREADY_CLOSED");
+      }
+      if (closure.status === "awaiting_payment") {
+        throw new ClosureError("CLOSURE_PAYMENT_PENDING");
+      }
+      if (!["payment_failed", "payment_canceled"].includes(closure.status)) {
+        throw new ClosureError("CLOSURE_PAYMENT_PENDING");
+      }
+      previousClosureStatus = closure.status;
+      log.info("payment.closure.retry_eligible", {
+        stage: "preparation",
+        previousClosureStatus,
+        retry: true,
+      });
+      const claimed = await deps.ListingClosure.findOneAndUpdate(
+        {
+          _id: closure._id,
+          listing: listing._id,
+          status: { $in: ["payment_failed", "payment_canceled"] },
+        },
+        { $set: { status: "awaiting_payment", lastAttemptAt: now } },
+        { new: true },
+      );
+      if (!claimed) {
+        const latest = await deps.ListingClosure.findOne({
+          listing: listing._id,
+        });
+        throw mapExistingClosureError(latest);
+      }
+      closure = claimed;
+    } else {
+      log.info("payment.closure.lookup.completed", {
+        stage: "preparation",
+        found: false,
+      });
+      try {
+        closure = await deps.ListingClosure.create({
+          listing: listing._id,
+          user: listing.userId,
+          closureType: "sold",
+          status: "awaiting_payment",
+          commissionSetting: commission._id,
+          commissionAmountMinor,
+          commissionCurrency,
+          commissionVersion: commission.version,
+          lastAttemptAt: now,
+          closedAt: null,
+        });
+        closureWasCreated = true;
+      } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
+        const existing = await deps.ListingClosure.findOne({
+          listing: listing._id,
+        });
+        throw mapExistingClosureError(existing);
+      }
+    }
+
+    // The snapshot stored on the closure is authoritative for all attempts.
+    const snapshotAmountMinor = closure.commissionAmountMinor;
+    const snapshotCurrency = closure.commissionCurrency || "SAR";
+    const internalReference = deps.generateReference();
+    const attemptLog = log.child({
+      closureId: closure._id ? String(closure._id) : null,
       internalReference,
-      provider: "myfatoorah",
       environment: providerEnvironment,
       amountMinor: snapshotAmountMinor,
       currency: snapshotCurrency,
-      status: "initiated",
     });
-  } catch (error) {
-    if (closureWasCreated) {
-      await deps.ListingClosure.deleteOne({
-        _id: closure._id,
-        status: "awaiting_payment",
-      }).catch(() => {});
-    } else if (previousClosureStatus) {
-      await deps.ListingClosure.findOneAndUpdate(
-        { _id: closure._id, status: "awaiting_payment" },
-        { $set: { status: previousClosureStatus } },
+    attemptLog.info("payment.reference.generated", {
+      stage: "preparation",
+      internalReference,
+    });
+
+    let payment;
+    try {
+      payment = await deps.Payment.create({
+        user: listing.userId,
+        listing: listing._id,
+        closure: closure._id,
+        internalReference,
+        provider: "myfatoorah",
+        environment: providerEnvironment,
+        amountMinor: snapshotAmountMinor,
+        currency: snapshotCurrency,
+        status: "initiated",
+        correlationId: log.correlationId,
+      });
+      attemptLog.info("payment.record.saved", {
+        stage: "preparation",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: null,
+        newStatus: payment.status || "initiated",
+        success: true,
+      });
+      attemptLog.info("payment.attempt.created", {
+        stage: "preparation",
+        paymentId: payment._id ? String(payment._id) : null,
+        attemptStatus: payment.status || "initiated",
+        retry: Boolean(previousClosureStatus),
+      });
+    } catch (error) {
+      if (closureWasCreated) {
+        await deps.ListingClosure.deleteOne({
+          _id: closure._id,
+          status: "awaiting_payment",
+        }).catch(() => {});
+      } else if (previousClosureStatus) {
+        await deps.ListingClosure.findOneAndUpdate(
+          { _id: closure._id, status: "awaiting_payment" },
+          { $set: { status: previousClosureStatus } },
+          { new: true },
+        ).catch(() => {});
+      }
+      throw error;
+    }
+
+    closure.lastPayment = payment._id;
+    try {
+      const withPayment = await deps.ListingClosure.findOneAndUpdate(
+        { _id: closure._id },
+        { $set: { lastPayment: payment._id } },
+        { new: true },
+      );
+      if (withPayment) closure = withPayment;
+    } catch {
+      // Payment.closure remains the authoritative link even if this pointer fails.
+    }
+
+    const customerName =
+      String(payer.name || "").trim() || String(listing.title || "").trim() || "DealOnIt User";
+
+    try {
+      const invoice = await provider.createPayment({
+        amountMinor: snapshotAmountMinor,
+        customerName,
+        customerEmail: payer.email || undefined,
+        customerReference: internalReference,
+        language,
+        userDefinedField: internalReference,
+      });
+      const verifiedAt = deps.now();
+      const updatedPayment = await deps.Payment.findOneAndUpdate(
+        { _id: payment._id, status: "initiated" },
+        {
+          $set: {
+            status: "pending",
+            invoiceId: invoice.invoiceId,
+            invoiceUrl: invoice.invoiceUrl,
+            lastVerifiedAt: verifiedAt,
+          },
+        },
+        { new: true },
+      );
+      const finalPayment =
+        updatedPayment || (await deps.Payment.findById(payment._id)) || payment;
+      attemptLog.info("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: "initiated",
+        newStatus: finalPayment.status || "pending",
+        reason: "payment_link_created",
+        source: "api_response",
+      });
+      attemptLog.info("payment.initiation.succeeded", {
+        stage: "final_outcome",
+        paymentId: payment._id ? String(payment._id) : null,
+        finalStatus: finalPayment.status || "pending",
+        success: true,
+        durationMs: Date.now() - startedAt,
+      });
+      closure.lastPayment = finalPayment._id;
+      return {
+        closure,
+        payment: finalPayment,
+        listing,
+        invoiceUrl: invoice.invoiceUrl,
+      };
+    } catch (error) {
+      const failedAt = deps.now();
+      const failureCode = safeFailureCode(error);
+      const failureReason = safeErrorMessage(error, "Payment initiation failed");
+      const failureHttpStatus = toFailureHttpStatus(error?.status);
+      const errorDetails = logProviderError(attemptLog, error, {
+        paymentId: payment._id ? String(payment._id) : null,
+      });
+      await deps.Payment.findOneAndUpdate(
+        { _id: payment._id, status: { $in: ["initiated", "pending"] } },
+        {
+          $set: {
+            status: "failed",
+            failedAt,
+            lastVerifiedAt: failedAt,
+            failureCode,
+            failureReason,
+            failureHttpStatus,
+            lastFailureAt: failedAt,
+          },
+        },
         { new: true },
       ).catch(() => {});
+      attemptLog.error("payment.status.transition", {
+        stage: "state_transition",
+        paymentId: payment._id ? String(payment._id) : null,
+        previousStatus: "initiated",
+        newStatus: "failed",
+        reason: failureReason,
+        source: "api_response",
+        success: false,
+        errorCode: errorDetails.errorCode,
+        httpStatus: failureHttpStatus,
+      });
+      const failedClosure = await deps.ListingClosure.findOneAndUpdate(
+        { _id: closure._id, status: "awaiting_payment" },
+        { $set: { status: "payment_failed" } },
+        { new: true },
+      ).catch(() => null);
+      if (failedClosure) closure = failedClosure;
+      else closure.status = "payment_failed";
+      const closureError = new ClosureError("PAYMENT_INIT_FAILED", {
+        cause: error,
+      });
+      attemptLog.error("payment.initiation.failed", {
+        stage: "final_outcome",
+        paymentId: payment._id ? String(payment._id) : null,
+        finalStatus: "failed",
+        success: false,
+        durationMs: Date.now() - startedAt,
+        errorCode: errorDetails.errorCode,
+        publicErrorCode: closureError.code,
+        errorMessage: errorDetails.errorMessage,
+        httpStatus: failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
+      throw closureError;
+    }
+  } catch (error) {
+    if (
+      !delegated &&
+      !(error instanceof ClosureError && error.code === "PAYMENT_INIT_FAILED")
+    ) {
+      const details = describePaymentError(error);
+      log.error("payment.request.validation.failed", {
+        stage: "validation",
+        success: false,
+        errorCode: error && error.code ? error.code : details.errorCode,
+        errorMessage: error && error.message ? error.message : details.errorMessage,
+        httpStatus: details.failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
+      log.error("payment.initiation.failed", {
+        stage: "final_outcome",
+        finalStatus: "failed",
+        success: false,
+        durationMs: Date.now() - startedAt,
+        errorCode: error && error.code ? error.code : details.errorCode,
+        errorMessage: error && error.message ? error.message : details.errorMessage,
+        httpStatus: details.failureHttpStatus,
+        stack: error && error.stack ? error.stack : undefined,
+      });
     }
     throw error;
-  }
-
-  closure.lastPayment = payment._id;
-  try {
-    const withPayment = await deps.ListingClosure.findOneAndUpdate(
-      { _id: closure._id },
-      { $set: { lastPayment: payment._id } },
-      { new: true },
-    );
-    if (withPayment) closure = withPayment;
-  } catch {
-    // Payment.closure remains the authoritative link even if this pointer fails.
-  }
-
-  const customerName =
-    String(payer.name || "").trim() || String(listing.title || "").trim() || "DealOnIt User";
-
-  try {
-    const invoice = await provider.createPayment({
-      amountMinor: snapshotAmountMinor,
-      customerName,
-      customerEmail: payer.email || undefined,
-      customerReference: internalReference,
-      language,
-      userDefinedField: internalReference,
-    });
-    const verifiedAt = deps.now();
-    const updatedPayment = await deps.Payment.findOneAndUpdate(
-      { _id: payment._id, status: "initiated" },
-      {
-        $set: {
-          status: "pending",
-          invoiceId: invoice.invoiceId,
-          invoiceUrl: invoice.invoiceUrl,
-          lastVerifiedAt: verifiedAt,
-        },
-      },
-      { new: true },
-    );
-    const finalPayment =
-      updatedPayment || (await deps.Payment.findById(payment._id)) || payment;
-    closure.lastPayment = finalPayment._id;
-    return {
-      closure,
-      payment: finalPayment,
-      listing,
-      invoiceUrl: invoice.invoiceUrl,
-    };
-  } catch (error) {
-    const failedAt = deps.now();
-    const failureCode = String(error?.code || "PAYMENT_INIT_FAILED").slice(
-      0,
-      50,
-    );
-    const failureReason = safeErrorMessage(error, "Payment initiation failed");
-    await deps.Payment.findOneAndUpdate(
-      { _id: payment._id, status: { $in: ["initiated", "pending"] } },
-      {
-        $set: {
-          status: "failed",
-          failedAt,
-          lastVerifiedAt: failedAt,
-          failureCode,
-          failureReason,
-        },
-      },
-      { new: true },
-    ).catch(() => {});
-    const failedClosure = await deps.ListingClosure.findOneAndUpdate(
-      { _id: closure._id, status: "awaiting_payment" },
-      { $set: { status: "payment_failed" } },
-      { new: true },
-    ).catch(() => null);
-    if (failedClosure) closure = failedClosure;
-    else closure.status = "payment_failed";
-    throw new ClosureError("PAYMENT_INIT_FAILED", { cause: error });
   }
 };
 
@@ -1313,6 +1886,7 @@ const buildPaidUpdate = (payment, providerStatus, source, now) => {
     lastVerifiedAt: now,
     failureCode: "",
     failureReason: "",
+    failureHttpStatus: null,
   };
   if (providerStatus.paymentId) {
     set.paymentId = String(providerStatus.paymentId).slice(0, 100);
@@ -1354,7 +1928,32 @@ const applyProviderStatus = async (
   const deps = resolveDeps(options);
   const payment = await deps.Payment.findById(paymentId);
   if (!payment) throw new ClosureError("PAYMENT_NOT_FOUND");
+  const log = createOperationLog(deps, {
+    correlationId:
+      options.correlationId || payment.correlationId || deps.correlationId,
+    paymentId: payment._id ? String(payment._id) : String(paymentId || ""),
+    closureId: payment.closure ? String(payment.closure) : null,
+    internalReference: payment.internalReference || null,
+    listingId: payment.listing ? String(payment.listing) : null,
+    userId: payment.user ? String(payment.user) : null,
+    paymentPurpose:
+      payment.paymentPurpose || (payment.closure ? "SALE_COMMISSION" : null),
+    pricingModel: payment.pricingModel || null,
+    environment: payment.environment || null,
+    amountMinor: payment.amountMinor ?? null,
+    currency: payment.currency || null,
+  });
+  const sourceType =
+    (source && source.sourceType) ||
+    (source && source.webhookReference ? "webhook" : "status_verification");
   if (!providerStatus || typeof providerStatus !== "object") {
+    log.error("payment.status.invalid", {
+      stage: "state_transition",
+      success: false,
+      errorCode: "INVALID_PAYMENT_STATUS",
+      errorMessage: "Provider payment status payload is invalid",
+      source: sourceType,
+    });
     throw new ClosureError("INVALID_PAYMENT_STATUS");
   }
 
@@ -1368,6 +1967,14 @@ const applyProviderStatus = async (
     ) ||
     status === "unknown"
   ) {
+    log.error("payment.status.invalid", {
+      stage: "state_transition",
+      success: false,
+      errorCode: "INVALID_PAYMENT_STATUS",
+      errorMessage: "Provider returned an unsupported payment status",
+      providerInvoiceStatus: status,
+      source: sourceType,
+    });
     throw new ClosureError("INVALID_PAYMENT_STATUS");
   }
 
@@ -1384,8 +1991,24 @@ const applyProviderStatus = async (
   // A paid payment is final; duplicate webhooks/returns are idempotent and
   // also repair closure/listing state if a previous attempt partially failed.
   if (payment.status === "paid") {
+    log.info("payment.status.already_processed", {
+      stage: "state_transition",
+      previousStatus: "paid",
+      newStatus: "paid",
+      reason: "duplicate_provider_status",
+      source: sourceType,
+      duplicate: true,
+      success: true,
+    });
     const result = await finalizePaidPayment(deps, payment, now);
     if (!result.ok) throw new ClosureError(result.code);
+    log.info("payment.completed", {
+      stage: "final_outcome",
+      previousStatus: "paid",
+      finalStatus: "paid",
+      outcome: "already_processed",
+      success: true,
+    });
     return {
       outcome: "already_processed",
       payment,
@@ -1408,8 +2031,24 @@ const applyProviderStatus = async (
     if (!updatedPayment) {
       const current = await deps.Payment.findById(payment._id);
       if (current && current.status === "paid") {
+        log.info("payment.status.already_processed", {
+          stage: "state_transition",
+          previousStatus: "paid",
+          newStatus: "paid",
+          reason: "concurrent_paid_transition",
+          source: sourceType,
+          duplicate: true,
+          success: true,
+        });
         const result = await finalizePaidPayment(deps, current, now);
         if (!result.ok) throw new ClosureError(result.code);
+        log.info("payment.completed", {
+          stage: "final_outcome",
+          previousStatus: "paid",
+          finalStatus: "paid",
+          outcome: "already_processed",
+          success: true,
+        });
         return {
           outcome: "already_processed",
           payment: current,
@@ -1422,6 +2061,16 @@ const applyProviderStatus = async (
 
     const result = await finalizePaidPayment(deps, updatedPayment, now);
     if (!result.ok) {
+      log.error("payment.status.transition_rolled_back", {
+        stage: "state_transition",
+        previousStatus: payment.status || null,
+        newStatus: payment.status || "pending",
+        attemptedStatus: "paid",
+        reason: result.code,
+        source: sourceType,
+        success: false,
+        errorCode: result.code,
+      });
       await deps.Payment.findOneAndUpdate(
         { _id: updatedPayment._id, status: "paid" },
         {
@@ -1437,6 +2086,23 @@ const applyProviderStatus = async (
       ).catch(() => {});
       throw new ClosureError(result.code);
     }
+    log.info("payment.status.transition", {
+      stage: "state_transition",
+      previousStatus: payment.status || null,
+      newStatus: "paid",
+      reason: "provider_status_paid",
+      source: sourceType,
+      success: true,
+    });
+    log.info("payment.completed", {
+      stage: "final_outcome",
+      previousStatus: payment.status || null,
+      finalStatus: "paid",
+      outcome: "paid",
+      success: true,
+      listingStatus: result.listing ? result.listing.status || null : null,
+      closureStatus: result.closure ? result.closure.status || null : null,
+    });
     return {
       outcome: "paid",
       payment: updatedPayment,
@@ -1471,8 +2137,34 @@ const applyProviderStatus = async (
       updatedPayment || (await deps.Payment.findById(payment._id));
     if (!current) throw new ClosureError("PAYMENT_NOT_FOUND");
     if (["paid", "failed", "canceled", "expired"].includes(current.status)) {
+      log.info("payment.status.already_processed", {
+        stage: "state_transition",
+        previousStatus: current.status,
+        newStatus: current.status,
+        reason: "provider_status_pending_after_terminal_state",
+        source: sourceType,
+        duplicate: true,
+        success: true,
+      });
       return { outcome: "already_processed", payment: current };
     }
+    log.info("payment.status.transition", {
+      stage: "state_transition",
+      previousStatus: payment.status || null,
+      newStatus: current.status || "pending",
+      reason: "provider_status_pending",
+      source: sourceType,
+      success: true,
+      failureCode: set.failureCode || null,
+      failureReason: set.failureReason || null,
+    });
+    log.info("payment.pending", {
+      stage: "final_outcome",
+      previousStatus: payment.status || null,
+      finalStatus: current.status || "pending",
+      outcome: "pending",
+      success: true,
+    });
     return { outcome: "pending", payment: current };
   }
 
@@ -1512,6 +2204,15 @@ const applyProviderStatus = async (
     const current = await deps.Payment.findById(payment._id);
     if (!current) throw new ClosureError("PAYMENT_NOT_FOUND");
     if (["paid", "failed", "canceled", "expired"].includes(current.status)) {
+      log.info("payment.status.already_processed", {
+        stage: "state_transition",
+        previousStatus: payment.status || null,
+        newStatus: current.status,
+        reason: "provider_status_terminal_state",
+        source: sourceType,
+        duplicate: true,
+        success: true,
+      });
       return { outcome: "already_processed", payment: current };
     }
     throw new ClosureError("PAYMENT_STATE_CONFLICT");
@@ -1532,6 +2233,33 @@ const applyProviderStatus = async (
       closure = await deps.ListingClosure.findById(updatedPayment.closure);
     }
   }
+  log.warn("payment.status.transition", {
+    stage: "state_transition",
+    previousStatus: payment.status || null,
+    newStatus: paymentStatus,
+    providerStatus: status,
+    reason: failureReason,
+    source: sourceType,
+    success: false,
+    errorCode: failureCode,
+  });
+  const outcomeEvent =
+    status === "canceled"
+      ? "payment.canceled"
+      : status === "expired"
+        ? "payment.expired"
+        : "payment.failed";
+  log.warn(outcomeEvent, {
+    stage: "final_outcome",
+    previousStatus: payment.status || null,
+    finalStatus: paymentStatus,
+    providerStatus: status,
+    outcome: paymentStatus,
+    success: false,
+    errorCode: failureCode,
+    errorMessage: failureReason,
+    closureStatus,
+  });
   return {
     outcome: paymentStatus,
     payment: updatedPayment,

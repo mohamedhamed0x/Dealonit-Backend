@@ -155,6 +155,57 @@ test("Payment schema normalizes blank provider references to null", () => {
   });
 });
 
+test("Payment schema persists failureHttpStatus bounds and diagnostic fields", async () => {
+  const payment = new Payment(basePayment());
+  await payment.validate();
+  assert.equal(payment.failureHttpStatus, null);
+  assert.equal(payment.correlationId, null);
+  assert.equal(payment.lastFailureAt, null);
+
+  for (const failureHttpStatus of [100, 400, 401, 422, 500, 599, null]) {
+    const valid = new Payment(basePayment({ failureHttpStatus }));
+    await valid.validate();
+    assert.equal(valid.failureHttpStatus, failureHttpStatus);
+  }
+
+  for (const failureHttpStatus of [99, 0, -1, 600, 401.5, "abc", NaN]) {
+    await assert.rejects(
+      () => new Payment(basePayment({ failureHttpStatus })).validate(),
+      /failureHttpStatus/,
+      `failureHttpStatus=${String(failureHttpStatus)}`,
+    );
+  }
+
+  const withDiagnostics = new Payment(
+    basePayment({
+      failureCode: "MYFATOORAH_HTTP_ERROR",
+      failureReason: "Provider unavailable",
+      failureHttpStatus: 502,
+      correlationId: "corr-attempt-123456",
+      lastFailureAt: new Date("2026-12-20T10:00:00Z"),
+    }),
+  );
+  await withDiagnostics.validate();
+  assert.equal(withDiagnostics.failureHttpStatus, 502);
+  assert.equal(withDiagnostics.correlationId, "corr-attempt-123456");
+  assert.ok(withDiagnostics.lastFailureAt instanceof Date);
+
+  await assert.rejects(
+    () =>
+      new Payment(
+        basePayment({ correlationId: "x".repeat(101) }),
+      ).validate(),
+    /correlationId/,
+  );
+  const indexes = Payment.schema.indexes();
+  assert.ok(
+    indexes.some(
+      ([definition]) => JSON.stringify(definition) === JSON.stringify({ correlationId: 1 }),
+    ),
+    "correlationId should be indexed for log correlation",
+  );
+});
+
 test("Payment schema defines unique reference and lookup indexes", () => {
   const indexes = Payment.schema.indexes();
   const findIndex = (fields) =>

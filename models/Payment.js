@@ -50,6 +50,18 @@ const nonEmptyString = {
   },
 };
 
+const optionalHttpStatus = {
+  type: Number,
+  default: null,
+  validate: {
+    validator: (value) =>
+      value === null ||
+      value === undefined ||
+      (Number.isInteger(value) && value >= 100 && value <= 599),
+    message: "HTTP status must be an integer between 100 and 599",
+  },
+};
+
 const PaymentSchema = new mongoose.Schema(
   {
     user: {
@@ -177,6 +189,16 @@ const PaymentSchema = new mongoose.Schema(
       maxlength: 500,
       default: "",
     },
+    // Original HTTP status returned by MyFatoorah when initiation failed.
+    // Null for network/timeout/validation failures without an HTTP response.
+    failureHttpStatus: optionalHttpStatus,
+    // Correlation ID of the payment attempt; reused by later verification and
+    // webhook logs so one attempt can be traced end-to-end.
+    correlationId: {
+      ...nonEmptyString,
+      maxlength: 100,
+    },
+    lastFailureAt: { type: Date, default: null },
     lastVerifiedAt: { type: Date, default: null },
     webhookReceivedAt: { type: Date, default: null },
     webhookEventReference: {
@@ -219,6 +241,7 @@ PaymentSchema.index(
   },
 );
 PaymentSchema.index({ user: 1, createdAt: -1 });
+PaymentSchema.index({ correlationId: 1 });
 
 const Payment = mongoose.model("Payment", PaymentSchema);
 

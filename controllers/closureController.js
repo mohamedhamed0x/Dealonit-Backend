@@ -1,6 +1,10 @@
 const { validationResult } = require("express-validator");
 const { translate, getLanguage, validationErrors } = require("../utils/i18n");
 const {
+  generateCorrelationId,
+  defaultPaymentLogger,
+} = require("../utils/paymentLogger");
+const {
   ClosureError,
   closeWithoutPayment,
   initiateSaleClosure,
@@ -23,15 +27,40 @@ const sendClosureError = (req, res, next, error) => {
 };
 
 exports.closeListing = async (req, res, next) => {
+  const correlationId = generateCorrelationId();
+  const log = defaultPaymentLogger.child({
+    correlationId,
+    listingId: req.params.id ? String(req.params.id) : null,
+    userId: req.user && req.user._id ? String(req.user._id) : null,
+    paymentPurpose: "SALE_COMMISSION",
+  });
+  log.info("payment.request.controller_received", {
+    stage: "request",
+    requestedPaymentType: req.body && req.body.sold === true ? "SALE_CLOSURE_PAID" : "SALE_CLOSURE",
+    listingId: req.params.id ? String(req.params.id) : null,
+  });
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
+    const list = validationErrors(req, errors);
+    log.error("payment.request.validation.failed", {
+      stage: "validation",
+      success: false,
+      errorCode: "VALIDATION_FAILED",
+      errorMessage: list.map((item) => item.msg).join("; ").slice(0, 500),
+    });
     return res
       .status(400)
-      .json({ success: false, errors: validationErrors(req, errors) });
+      .json({ success: false, errors: list });
   }
 
   const sold = req.body.sold;
   if (typeof sold !== "boolean") {
+    log.error("payment.request.validation.failed", {
+      stage: "validation",
+      success: false,
+      errorCode: "VALIDATION_FAILED",
+      errorMessage: "sold must be a boolean",
+    });
     return res.status(400).json({
       success: false,
       errors: [
@@ -46,13 +75,21 @@ exports.closeListing = async (req, res, next) => {
       ],
     });
   }
+  log.info("payment.request.validation.completed", {
+    stage: "validation",
+    success: true,
+    sold,
+  });
 
   try {
     if (sold === false) {
-      const result = await closeWithoutPayment({
-        listingId: req.params.id,
-        userId: req.user._id,
-      });
+      const result = await closeWithoutPayment(
+        {
+          listingId: req.params.id,
+          userId: req.user._id,
+        },
+        { correlationId },
+      );
       return res.json({
         success: true,
         message: translate(
@@ -70,17 +107,20 @@ exports.closeListing = async (req, res, next) => {
       });
     }
 
-    const result = await initiateSaleClosure({
-      listingId: req.params.id,
-      userId: req.user._id,
-      language: getLanguage(req),
-      salePrice: req.body.salePrice,
-      saleConfirmed: req.body.saleConfirmed === true,
-      payer: {
-        name: req.user.name,
-        email: req.user.email,
+    const result = await initiateSaleClosure(
+      {
+        listingId: req.params.id,
+        userId: req.user._id,
+        language: getLanguage(req),
+        salePrice: req.body.salePrice,
+        saleConfirmed: req.body.saleConfirmed === true,
+        payer: {
+          name: req.user.name,
+          email: req.user.email,
+        },
       },
-    });
+      { correlationId },
+    );
     if (result.paymentRequired === false) {
       return res.json({
         success: true,
@@ -126,16 +166,32 @@ exports.closeListing = async (req, res, next) => {
 };
 
 exports.initiatePrepaidPayment = async (req, res, next) => {
+  const correlationId = generateCorrelationId();
+  const log = defaultPaymentLogger.child({
+    correlationId,
+    listingId: req.params.id ? String(req.params.id) : null,
+    userId: req.user && req.user._id ? String(req.user._id) : null,
+    paymentPurpose: "LISTING_ACTIVATION",
+    pricingModel: "PREPAID",
+  });
+  log.info("payment.request.controller_received", {
+    stage: "request",
+    requestedPaymentType: "LISTING_ACTIVATION",
+    listingId: req.params.id ? String(req.params.id) : null,
+  });
   try {
-    const result = await initiatePrepaidPaymentService({
-      listingId: req.params.id,
-      userId: req.user._id,
-      language: getLanguage(req),
-      payer: {
-        name: req.user.name,
-        email: req.user.email,
+    const result = await initiatePrepaidPaymentService(
+      {
+        listingId: req.params.id,
+        userId: req.user._id,
+        language: getLanguage(req),
+        payer: {
+          name: req.user.name,
+          email: req.user.email,
+        },
       },
-    });
+      { correlationId },
+    );
     return res.status(result.reused ? 200 : 201).json({
       success: true,
       reused: Boolean(result.reused),

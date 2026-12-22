@@ -10,6 +10,7 @@ const {
   assertMyFatoorahConfigured,
   MyFatoorahConfigurationError,
 } = require("../config/myfatoorah");
+const { createPaymentLogger } = require("../utils/paymentLogger");
 
 const ERROR_CODES = Object.freeze({
   NOT_CONFIGURED: "MYFATOORAH_NOT_CONFIGURED",
@@ -97,6 +98,42 @@ const extractProviderMessage = (payload) => {
     }
   }
   return parts.join("; ");
+};
+
+/**
+ * Convert provider ValidationErrors into a small array of safe strings for
+ * structured logging. The logger layer applies final sanitization.
+ */
+const summarizeValidationErrors = (payload) => {
+  if (!payload || typeof payload !== "object") return null;
+  const raw = payload.ValidationErrors;
+  if (raw === undefined || raw === null) return null;
+  const entries = Array.isArray(raw) ? raw : [raw];
+  const output = [];
+  for (const entry of entries.slice(0, 20)) {
+    if (!entry) continue;
+    if (typeof entry === "string") {
+      if (entry.trim()) output.push(entry.trim());
+    } else if (typeof entry === "object") {
+      const name = entry.Name || entry.name || entry.param;
+      const message =
+        entry.Error || entry.error || entry.Message || entry.message;
+      if (message) {
+        output.push(name ? `${name}: ${message}` : String(message));
+      }
+    }
+  }
+  return output.length > 0 ? output : null;
+};
+
+const getSafeUrlHost = (value) => {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    return url.host || null;
+  } catch {
+    return null;
+  }
 };
 
 const normalizeInvoiceStatus = (value) => {
@@ -333,8 +370,41 @@ const resolveFetchImpl = (providedFetchImpl) => {
 const createMyFatoorahService = (options = {}) => {
   const config = options.config || assertMyFatoorahConfigured(options.env || process.env);
   const fetchImpl = resolveFetchImpl(options.fetchImpl);
+  const basePaymentLogger =
+    options.logger && typeof options.logger.info === "function"
+      ? options.logger
+      : createPaymentLogger({ logger: options.logger });
+  const safeEmit = (method, event, fields) => {
+    try {
+      if (typeof basePaymentLogger[method] === "function") {
+        basePaymentLogger[method](event, fields);
+      }
+    } catch {
+      // Provider logging must never fail a payment request.
+    }
+  };
+  const paymentLogger = {
+    baseFields: basePaymentLogger.baseFields || {},
+    info: (event, fields) => safeEmit("info", event, fields),
+    warn: (event, fields) => safeEmit("warn", event, fields),
+    error: (event, fields) => safeEmit("error", event, fields),
+  };
+  const providerHost = getSafeUrlHost(config.apiUrl);
 
-  const post = async (endpoint, body) => {
+  const post = async (endpoint, body, requestMeta = {}) => {
+    const startedAt = Date.now();
+    const baseFields = {
+      environment: config.environment,
+      providerHost,
+      httpMethod: "POST",
+      endpoint,
+      ...requestMeta,
+    };
+    paymentLogger.info("payment.provider.request.started", {
+      stage: "provider_request",
+      ...baseFields,
+    });
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), config.timeoutMs);
     let response;
@@ -350,28 +420,76 @@ const createMyFatoorahService = (options = {}) => {
         signal: controller.signal,
       });
     } catch (error) {
-      if (error && (error.name === "AbortError" || error.code === "ABORT_ERR")) {
-        throw new MyFatoorahError("MyFatoorah request timed out", {
-          code: ERROR_CODES.TIMEOUT,
-        });
-      }
-      throw new MyFatoorahError("Unable to reach MyFatoorah", {
-        code: ERROR_CODES.NETWORK_ERROR,
-        details: error && error.message ? String(error.message) : null,
+      const durationMs = Date.now() - startedAt;
+      const isTimeout = Boolean(
+        error && (error.name === "AbortError" || error.code === "ABORT_ERR"),
+      );
+      const providerError = isTimeout
+        ? new MyFatoorahError("MyFatoorah request timed out", {
+            code: ERROR_CODES.TIMEOUT,
+          })
+        : new MyFatoorahError("Unable to reach MyFatoorah", {
+            code: ERROR_CODES.NETWORK_ERROR,
+            details: error && error.message ? String(error.message) : null,
+          });
+      paymentLogger.error("payment.provider.request.failed", {
+        stage: "provider_request",
+        ...baseFields,
+        durationMs,
+        success: false,
+        errorCode: providerError.code,
+        errorMessage: providerError.message,
+        httpStatus: null,
+        networkErrorName: error && error.name ? error.name : null,
+        networkErrorCode: error && error.code ? error.code : null,
+        networkErrorMessage: error && error.message ? error.message : null,
+        timeout: isTimeout,
       });
+      throw providerError;
     } finally {
       clearTimeout(timeout);
     }
 
     let payload = null;
+    let parseFailed = false;
     try {
       payload = await response.json();
     } catch {
       payload = null;
+      parseFailed = true;
+    }
+    const durationMs = Date.now() - startedAt;
+
+    if (parseFailed) {
+      paymentLogger.warn("payment.provider.response.parse_failed", {
+        stage: "provider_response",
+        ...baseFields,
+        durationMs,
+        success: false,
+        httpStatus: response.status,
+        errorCode: ERROR_CODES.INVALID_RESPONSE,
+        errorMessage: "Provider response could not be parsed as JSON",
+      });
     }
 
     if (!response.ok) {
       const providerMessage = extractProviderMessage(payload);
+      const validationErrors = summarizeValidationErrors(payload);
+      paymentLogger.error("payment.provider.request.failed", {
+        stage: "provider_response",
+        ...baseFields,
+        durationMs,
+        success: false,
+        httpStatus: response.status,
+        providerIsSuccess:
+          payload && typeof payload.IsSuccess === "boolean"
+            ? payload.IsSuccess
+            : null,
+        providerMessage,
+        validationErrors,
+        errorCode: ERROR_CODES.HTTP_ERROR,
+        errorMessage: providerMessage || `MyFatoorah returned HTTP ${response.status}`,
+      });
       throw new MyFatoorahError(
         providerMessage || `MyFatoorah returned HTTP ${response.status}`,
         {
@@ -383,6 +501,15 @@ const createMyFatoorahService = (options = {}) => {
     }
 
     if (!payload || typeof payload !== "object") {
+      paymentLogger.error("payment.provider.response.invalid", {
+        stage: "provider_response",
+        ...baseFields,
+        durationMs,
+        success: false,
+        httpStatus: response.status,
+        errorCode: ERROR_CODES.INVALID_RESPONSE,
+        errorMessage: "MyFatoorah returned a malformed response",
+      });
       throw new MyFatoorahError("MyFatoorah returned a malformed response", {
         code: ERROR_CODES.INVALID_RESPONSE,
         status: response.status,
@@ -391,6 +518,20 @@ const createMyFatoorahService = (options = {}) => {
 
     if (payload.IsSuccess !== true) {
       const providerMessage = extractProviderMessage(payload);
+      const validationErrors = summarizeValidationErrors(payload);
+      paymentLogger.error("payment.provider.response.rejected", {
+        stage: "provider_response",
+        ...baseFields,
+        durationMs,
+        success: false,
+        httpStatus: response.status,
+        providerIsSuccess: false,
+        providerMessage,
+        validationErrors,
+        errorCode: ERROR_CODES.PROVIDER_ERROR,
+        errorMessage:
+          providerMessage || "MyFatoorah reported an unsuccessful request",
+      });
       throw new MyFatoorahError(
         providerMessage || "MyFatoorah reported an unsuccessful request",
         {
@@ -400,6 +541,18 @@ const createMyFatoorahService = (options = {}) => {
         },
       );
     }
+
+    paymentLogger.info("payment.provider.request.completed", {
+      stage: "provider_response",
+      ...baseFields,
+      durationMs,
+      success: true,
+      httpStatus: response.status,
+      providerIsSuccess: true,
+      providerMessage:
+        typeof payload.Message === "string" ? payload.Message : "",
+      validationErrors: null,
+    });
 
     return payload;
   };
@@ -462,8 +615,32 @@ const createMyFatoorahService = (options = {}) => {
       }
     }
 
-    const payload = await post(config.endpoints.sendPayment, requestBody);
-    return normalizePaymentResponse(payload, requestBody);
+    const payload = await post(config.endpoints.sendPayment, requestBody, {
+      requestType: "SendPayment",
+      amountMinor: input.amountMinor,
+      amountMajor,
+      currency: config.currency,
+      customerLanguage: language,
+      customerReference,
+      paymentPurpose:
+        input.paymentPurpose ||
+        (paymentLogger.baseFields && paymentLogger.baseFields.paymentPurpose) ||
+        null,
+      callbackUrlHost: getSafeUrlHost(callbackUrl),
+      errorUrlHost: getSafeUrlHost(errorUrl),
+    });
+    try {
+      return normalizePaymentResponse(payload, requestBody);
+    } catch (error) {
+      paymentLogger.error("payment.provider.response.invalid", {
+        stage: "provider_response",
+        requestType: "SendPayment",
+        success: false,
+        errorCode: error && error.code ? error.code : ERROR_CODES.INVALID_RESPONSE,
+        errorMessage: error && error.message ? error.message : "Invalid invoice response",
+      });
+      throw error;
+    }
   };
 
   const getPaymentStatus = async ({ key, keyType = "InvoiceId" } = {}) => {
@@ -484,11 +661,48 @@ const createMyFatoorahService = (options = {}) => {
         code: ERROR_CODES.INVALID_REQUEST,
       });
     }
-    const payload = await post(config.endpoints.getPaymentStatus, {
-      Key: normalizedKey,
-      KeyType: normalizedKeyType,
+    const payload = await post(
+      config.endpoints.getPaymentStatus,
+      {
+        Key: normalizedKey,
+        KeyType: normalizedKeyType,
+      },
+      {
+        requestType: "GetPaymentStatus",
+        lookupKeyType: normalizedKeyType,
+      },
+    );
+    let normalized;
+    try {
+      normalized = normalizeStatusResponse(payload, normalizedKey);
+    } catch (error) {
+      paymentLogger.error("payment.provider.response.invalid", {
+        stage: "provider_response",
+        requestType: "GetPaymentStatus",
+        lookupKeyType: normalizedKeyType,
+        success: false,
+        errorCode: error && error.code ? error.code : ERROR_CODES.INVALID_RESPONSE,
+        errorMessage:
+          error && error.message ? error.message : "Invalid status response",
+      });
+      throw error;
+    }
+    paymentLogger.info("payment.provider.status.resolved", {
+      stage: "provider_response",
+      requestType: "GetPaymentStatus",
+      lookupKeyType: normalizedKeyType,
+      success: normalized.isPaid === true,
+      providerInvoiceStatus: normalized.status,
+      providerRawStatus: normalized.rawStatus,
+      providerIsPaid: normalized.isPaid === true,
+      amountMinor: normalized.amountMinor,
+      currency: normalized.currency,
+      transactionStatus: normalized.transactionStatus,
+      transactionCount: Array.isArray(normalized.transactions)
+        ? normalized.transactions.length
+        : 0,
     });
-    return normalizeStatusResponse(payload, normalizedKey);
+    return normalized;
   };
 
   const getInvoiceStatus = (invoiceId) =>
