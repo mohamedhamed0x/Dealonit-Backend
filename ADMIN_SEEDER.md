@@ -14,8 +14,10 @@ running the command:
 - `ADMIN_NAME` — administrator display name (required, trimmed).
 - `ADMIN_EMAIL` — administrator email address (required, validated, trimmed and
   lowercased).
-- `ADMIN_PASSWORD` — administrator password (required, at least 6 characters,
-  matching the registration password minimum). Do not commit real credentials.
+- `ADMIN_PASSWORD` — administrator password (required). It must be at least 12
+  characters long and include at least one uppercase letter, one lowercase
+  letter, one number, and one special character. Do not commit real
+  credentials.
 
 `.env.example` contains only empty placeholders.
 
@@ -39,10 +41,16 @@ startup, deployment hooks, or any automatic initialization step.
     non-zero status code, and reports that manual authorization is required.
     Promote an existing user only through a controlled database/operations
     process after verifying their identity.
+- Password validation: the seeder reports clear validation errors (without
+  echoing the password or any secret) when `ADMIN_PASSWORD` is missing, shorter
+  than 12 characters, or lacks an uppercase letter, lowercase letter, number,
+  or special character. The normal user registration password policy is
+  unchanged.
 - New account: created with the supplied name, email and password, `role:
   "admin"`, `emailVerified: true`, and the `emailVerifiedAt` timestamp. The
-  existing `User` model pre-save hook hashes the password; the seeder never logs
-  credentials or saves a plaintext password itself.
+  existing `User` model pre-save hook hashes the password once; the seeder never
+  logs credentials, never stores a plaintext password, and never pre-hashes the
+  password itself.
 - Duplicate-key races are handled safely and never create or overwrite a second
   account.
 - The database connection is always closed in a `finally` block.

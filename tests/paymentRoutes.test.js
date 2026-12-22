@@ -77,12 +77,13 @@ const { initiateSaleClosure } = require("../services/closureService");
 const express = require("express");
 const paymentRoutes = require("../routes/payments");
 
-const originalFetch = global.fetch;
+const nodeFetchPath = require.resolve("node-fetch");
+const originalNodeFetch = require("node-fetch");
 let fetchCalls = [];
 let fetchMode = "ok";
 let providerData = null;
 
-global.fetch = async (url, options = {}) => {
+const mockFetch = async (url, options = {}) => {
   const body = options.body ? JSON.parse(options.body) : {};
   fetchCalls.push({ url, options, body });
   if (fetchMode === "network-error") {
@@ -111,6 +112,7 @@ global.fetch = async (url, options = {}) => {
     }),
   };
 };
+require.cache[nodeFetchPath].exports = mockFetch;
 
 let server;
 let baseUrl;
@@ -169,7 +171,7 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  global.fetch = originalFetch;
+  require.cache[nodeFetchPath].exports = originalNodeFetch;
   if (server) await new Promise((resolve) => server.close(resolve));
 });
 

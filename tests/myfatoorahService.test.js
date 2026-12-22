@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const http = require("node:http");
 const {
   resolveMyFatoorahConfig,
 } = require("../config/myfatoorah");
@@ -12,6 +13,8 @@ const {
   normalizeInvoiceStatus,
   normalizeTransactionStatus,
   extractProviderMessage,
+  getDefaultFetchImpl,
+  resolveFetchImpl,
   createMyFatoorahService,
 } = require("../services/myfatoorahService");
 
@@ -396,4 +399,145 @@ test("getInvoiceStatus maps pending/canceled states and rejects malformed data",
     () => service.getPaymentStatus({ key: "1", keyType: "Unknown" }),
     (error) => error.code === ERROR_CODES.INVALID_REQUEST,
   );
+});
+
+test("Node 16 default fetch uses node-fetch and preserves request/response handling without globalThis.fetch", async () => {
+  assert.equal(typeof getDefaultFetchImpl(), "function");
+
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          IsSuccess: true,
+          Message: "Invoice Created Successfully!",
+          ValidationErrors: null,
+          Data: {
+            InvoiceId: 300034,
+            InvoiceURL: "https://demo.myfatoorah.com/ie/0106230003434",
+            CustomerReference: "CLOSURE-PAY-1",
+            UserDefinedField: "CLOSURE-PAY-1",
+          },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const originalFetch = globalThis.fetch;
+  const hadGlobalFetch = Object.prototype.hasOwnProperty.call(
+    globalThis,
+    "fetch",
+  );
+  try {
+    delete globalThis.fetch;
+    assert.equal(globalThis.fetch, undefined);
+
+    const baseConfig = resolveMyFatoorahConfig(ENV);
+    const service = createMyFatoorahService({
+      config: { ...baseConfig, apiUrl: `http://127.0.0.1:${port}` },
+    });
+    const result = await service.createPayment(PAYMENT_INPUT);
+
+    assert.equal(received.length, 1);
+    assert.equal(received[0].method, "POST");
+    assert.equal(received[0].url, "/v2/SendPayment");
+    assert.equal(received[0].headers.authorization, "Bearer super-secret-api-key");
+    assert.equal(received[0].headers["content-type"], "application/json");
+    assert.equal(received[0].headers.accept, "application/json");
+    const body = JSON.parse(received[0].body);
+    assert.equal(body.InvoiceValue, 50.5);
+    assert.equal(body.CustomerName, "Ahmed Ali");
+    assert.deepEqual(result, {
+      invoiceId: "300034",
+      invoiceUrl: "https://demo.myfatoorah.com/ie/0106230003434",
+      customerReference: "CLOSURE-PAY-1",
+      userDefinedField: "CLOSURE-PAY-1",
+      message: "Invoice Created Successfully!",
+    });
+  } finally {
+    if (hadGlobalFetch) globalThis.fetch = originalFetch;
+    else delete globalThis.fetch;
+    if (typeof server.closeAllConnections === "function") {
+      server.closeAllConnections();
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("node-fetch default handles timeout via AbortController and maps to MYFATOORAH_TIMEOUT", async () => {
+  const server = http.createServer(() => {
+    // Intentionally never respond so the client timeout aborts the request.
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const baseConfig = resolveMyFatoorahConfig(ENV);
+    const service = createMyFatoorahService({
+      config: {
+        ...baseConfig,
+        apiUrl: `http://127.0.0.1:${port}`,
+        timeoutMs: 25,
+      },
+    });
+    await assert.rejects(
+      () => service.createPayment(PAYMENT_INPUT),
+      (error) =>
+        error instanceof MyFatoorahError &&
+        error.code === ERROR_CODES.TIMEOUT,
+    );
+  } finally {
+    if (typeof server.closeAllConnections === "function") {
+      server.closeAllConnections();
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("missing or invalid fetch is an infrastructure error, never MYFATOORAH_NOT_CONFIGURED", () => {
+  assert.throws(
+    () =>
+      createMyFatoorahService({
+        env: ENV,
+        fetchImpl: "not-a-function",
+      }),
+    (error) =>
+      error instanceof MyFatoorahError &&
+      error.code === ERROR_CODES.FETCH_UNAVAILABLE &&
+      error.code !== ERROR_CODES.NOT_CONFIGURED,
+  );
+
+  const nodeFetchPath = require.resolve("node-fetch");
+  require(nodeFetchPath);
+  const cacheEntry = require.cache[nodeFetchPath];
+  const originalExports = cacheEntry.exports;
+  try {
+    cacheEntry.exports = {};
+    assert.equal(getDefaultFetchImpl(), null);
+    assert.throws(
+      () => resolveFetchImpl(undefined),
+      (error) =>
+        error instanceof MyFatoorahError &&
+        error.code === ERROR_CODES.FETCH_UNAVAILABLE &&
+        error.code !== ERROR_CODES.NOT_CONFIGURED,
+    );
+    assert.throws(
+      () => createMyFatoorahService({ env: ENV }),
+      (error) =>
+        error instanceof MyFatoorahError &&
+        error.code === ERROR_CODES.FETCH_UNAVAILABLE &&
+        error.code !== ERROR_CODES.NOT_CONFIGURED,
+    );
+  } finally {
+    cacheEntry.exports = originalExports;
+  }
 });

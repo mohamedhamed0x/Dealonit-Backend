@@ -1,4 +1,7 @@
 const mongoose = require("mongoose");
+// LISTING_CONDITIONS contains standard (new/used) and pet (trained/untrained)
+// values; existing records remain valid and the category validator enforces the
+// correct subset on create/update.
 const { ANIMAL_TYPES, LISTING_CONDITIONS } = require("../utils/listingAttributes");
 const { CITY_CODES } = require("../utils/saudiCities");
 const { PRICING_MODELS, PRICING_CURRENCY } = require("../utils/pricing");

@@ -7,7 +7,8 @@ const {
   isPetCategory,
   isValidAnimalType,
   normalizeCondition,
-  LISTING_CONDITIONS,
+  isValidStandardCondition,
+  isValidPetCondition,
 } = require("../utils/listingAttributes");
 const { isValidSaudiCity } = require("../utils/saudiCities");
 const {
@@ -111,14 +112,22 @@ const attributeValidators = [
   }),
   body("condition").custom((value, { req }) => {
     const context = req.listingAttributeContext || {};
-    if (context.isPet) return true;
     const effectiveValue =
       value !== undefined ? value : context.existing?.condition;
     const normalized = normalizeCondition(effectiveValue);
+    if (context.isPet) {
+      // Legacy pet listings may not have a condition yet; when a value is
+      // supplied (or inherited) it must be a pet-specific value.
+      if (!normalized) return true;
+      if (!isValidPetCondition(normalized)) {
+        throw new Error("validation.petCondition");
+      }
+      return true;
+    }
     if (!normalized) {
       throw new Error("validation.conditionRequired");
     }
-    if (!LISTING_CONDITIONS.includes(normalized)) {
+    if (!isValidStandardCondition(normalized)) {
       throw new Error("validation.condition");
     }
     return true;

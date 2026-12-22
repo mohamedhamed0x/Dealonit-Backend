@@ -27,6 +27,10 @@ const messages = {
     ar: "الحالة يجب أن تكون جديد أو مستعمل",
     en: "Condition must be new or used",
   },
+  "validation.petCondition": {
+    ar: "الحالة يجب أن تكون مدرب أو غير مدرب",
+    en: "Condition must be trained or untrained",
+  },
   "validation.conditionRequired": {
     ar: "يرجى اختيار حالة الإعلان",
     en: "Please select the item condition",

@@ -13,6 +13,7 @@ const {
 
 const ERROR_CODES = Object.freeze({
   NOT_CONFIGURED: "MYFATOORAH_NOT_CONFIGURED",
+  FETCH_UNAVAILABLE: "MYFATOORAH_FETCH_UNAVAILABLE",
   INVALID_REQUEST: "MYFATOORAH_INVALID_REQUEST",
   TIMEOUT: "MYFATOORAH_TIMEOUT",
   NETWORK_ERROR: "MYFATOORAH_NETWORK_ERROR",
@@ -286,21 +287,52 @@ const normalizePaymentResponse = (payload, request) => {
 };
 
 /**
+ * Resolve the fetch implementation used by MyFatoorah.
+ *
+ * Node.js 16 does not provide globalThis.fetch, so node-fetch@2 (CommonJS,
+ * supports Node 16 and AbortSignal) is the default. Callers may still inject
+ * options.fetchImpl. A missing/invalid implementation is a runtime
+ * infrastructure error, never a payment-configuration error.
+ */
+const getDefaultFetchImpl = () => {
+  try {
+    const nodeFetch = require("node-fetch");
+    const fetchFn = nodeFetch && nodeFetch.default ? nodeFetch.default : nodeFetch;
+    return typeof fetchFn === "function" ? fetchFn : null;
+  } catch {
+    return null;
+  }
+};
+
+const resolveFetchImpl = (providedFetchImpl) => {
+  if (providedFetchImpl !== undefined && providedFetchImpl !== null) {
+    if (typeof providedFetchImpl !== "function") {
+      throw new MyFatoorahError("An invalid fetch implementation was provided for MyFatoorah", {
+        code: ERROR_CODES.FETCH_UNAVAILABLE,
+      });
+    }
+    return providedFetchImpl;
+  }
+  const defaultFetch = getDefaultFetchImpl();
+  if (typeof defaultFetch !== "function") {
+    throw new MyFatoorahError("No fetch implementation is available for MyFatoorah", {
+      code: ERROR_CODES.FETCH_UNAVAILABLE,
+    });
+  }
+  return defaultFetch;
+};
+
+/**
  * Build a MyFatoorah client.
  *
  * Options:
  * - env: environment object (default process.env)
  * - config: pre-resolved config override
- * - fetchImpl: fetch implementation (default globalThis.fetch)
+ * - fetchImpl: fetch implementation (default Node 16-compatible node-fetch)
  */
 const createMyFatoorahService = (options = {}) => {
   const config = options.config || assertMyFatoorahConfigured(options.env || process.env);
-  const fetchImpl = options.fetchImpl || globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    throw new MyFatoorahError("No fetch implementation is available for MyFatoorah", {
-      code: ERROR_CODES.NOT_CONFIGURED,
-    });
-  }
+  const fetchImpl = resolveFetchImpl(options.fetchImpl);
 
   const post = async (endpoint, body) => {
     const controller = new AbortController();
@@ -482,5 +514,7 @@ module.exports = {
   normalizeStatusResponse,
   normalizePaymentResponse,
   extractProviderMessage,
+  getDefaultFetchImpl,
+  resolveFetchImpl,
   createMyFatoorahService,
 };

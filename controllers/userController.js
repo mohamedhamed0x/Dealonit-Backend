@@ -42,13 +42,13 @@ exports.getUserListings = async (req, res, next) => {
     const isOwner =
       requestingUser &&
       String(requestingUser._id) === String(req.params.userId);
-    const isAdmin =
-      requestingUser &&
-      String(requestingUser.role || "").trim().toLowerCase() === "admin";
+    // Admins use their dedicated admin endpoints for full visibility; on this
+    // public profile route they only see publicly visible listings unless they
+    // are the listing owner.
     const now = new Date();
     const filter = {
       userId: req.params.userId,
-      ...(isOwner || isAdmin
+      ...(isOwner
         ? { status: { $nin: ["rejected", "closed"] } }
         : {
             status: { $nin: ["rejected", "closed"] },

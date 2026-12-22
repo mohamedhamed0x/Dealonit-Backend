@@ -573,7 +573,7 @@ const initiatePostSaleCommissionClosure = async (
   const customerName =
     String(payer.name || "").trim() ||
     String(listing.title || "").trim() ||
-    "Deal On It User";
+    "DealOnIt User";
 
   try {
     const invoice = await provider.createPayment({
@@ -783,7 +783,7 @@ const initiatePrepaidPayment = async (
   const customerName =
     String(payer.name || "").trim() ||
     String(listing.title || "").trim() ||
-    "Deal On It User";
+    "DealOnIt User";
 
   try {
     const invoice = await provider.createPayment({
@@ -994,7 +994,7 @@ const initiateSaleClosure = async (
   }
 
   const customerName =
-    String(payer.name || "").trim() || String(listing.title || "").trim() || "Deal On It User";
+    String(payer.name || "").trim() || String(listing.title || "").trim() || "DealOnIt User";
 
   try {
     const invoice = await provider.createPayment({

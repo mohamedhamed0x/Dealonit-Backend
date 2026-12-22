@@ -13,8 +13,27 @@ const User = require("../models/User");
  * environment. It never modifies an existing account.
  */
 
-const MIN_ADMIN_PASSWORD_LENGTH = 6;
+const MIN_ADMIN_PASSWORD_LENGTH = 12;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const ADMIN_PASSWORD_RULES = Object.freeze([
+  {
+    pattern: /[A-Z]/,
+    message: "ADMIN_PASSWORD must include at least one uppercase letter.",
+  },
+  {
+    pattern: /[a-z]/,
+    message: "ADMIN_PASSWORD must include at least one lowercase letter.",
+  },
+  {
+    pattern: /[0-9]/,
+    message: "ADMIN_PASSWORD must include at least one number.",
+  },
+  {
+    pattern: /[^A-Za-z0-9\s]/,
+    message: "ADMIN_PASSWORD must include at least one special character.",
+  },
+]);
 
 const normalizeAdminEmail = (value) =>
   String(value ?? "")
@@ -36,10 +55,17 @@ const validateAdminEnv = (env = process.env) => {
   }
   if (!password) {
     errors.push("ADMIN_PASSWORD is required.");
-  } else if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
-    errors.push(
-      `ADMIN_PASSWORD must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`,
-    );
+  } else {
+    if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+      errors.push(
+        `ADMIN_PASSWORD must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`,
+      );
+    }
+    for (const rule of ADMIN_PASSWORD_RULES) {
+      if (!rule.pattern.test(password)) {
+        errors.push(rule.message);
+      }
+    }
   }
 
   if (errors.length > 0) {
@@ -157,6 +183,7 @@ if (require.main === module) {
 
 module.exports = {
   MIN_ADMIN_PASSWORD_LENGTH,
+  ADMIN_PASSWORD_RULES,
   normalizeAdminEmail,
   validateAdminEnv,
   isDuplicateKeyError,

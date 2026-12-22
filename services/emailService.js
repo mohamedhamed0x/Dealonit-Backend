@@ -28,7 +28,7 @@ const getZohoConfig = (env = process.env) => {
   const user = String(env.ZOHO_SMTP_USER || "").trim();
   const password = String(env.ZOHO_SMTP_PASSWORD || "");
   const fromEmail = String(env.ZOHO_FROM_EMAIL || user).trim();
-  const fromName = String(env.ZOHO_FROM_NAME || "Deal On It").trim();
+  const fromName = String(env.ZOHO_FROM_NAME || "DealOnIt").trim();
 
   if (!host || !Number.isInteger(port) || port <= 0 || !user || !password || !fromEmail) {
     return null;
@@ -49,28 +49,28 @@ const OTP_COPY = {
   ar: {
     dir: "rtl",
     lang: "ar",
-    subject: "رمز التحقق من بريدك الإلكتروني - Deal On It",
+    subject: "رمز التحقق من بريدك الإلكتروني - DealOnIt",
     preheader: "رمز التحقق الخاص بك صالح لمدة 5 دقائق",
     title: "رمز التحقق من البريد الإلكتروني",
     greeting: (name) => `مرحبًا ${name || "بك"}،`,
-    intro: "لإكمال إنشاء حسابك في Deal On It، استخدم رمز التحقق التالي:",
+    intro: "لإكمال إنشاء حسابك في DealOnIt، استخدم رمز التحقق التالي:",
     expiry: "رمز التحقق صالح لمدة 5 دقائق فقط ولا يمكن استخدامه إلا مرة واحدة.",
     ignore:
       "إذا لم تطلب هذا الرمز، فتجاهل هذه الرسالة ولا تشارك الرمز مع أي شخص.",
-    footer: "Deal On It - سوقك الآمن للبيع والشراء",
+    footer: "DealOnIt - سوقك الآمن للبيع والشراء",
   },
   en: {
     dir: "ltr",
     lang: "en",
-    subject: "Your Deal On It email verification code",
+    subject: "Your DealOnIt email verification code",
     preheader: "Your verification code is valid for 5 minutes",
     title: "Verify your email address",
     greeting: (name) => `Hello ${name || "there"},`,
-    intro: "Use the following verification code to finish creating your Deal On It account:",
+    intro: "Use the following verification code to finish creating your DealOnIt account:",
     expiry: "This code is valid for 5 minutes only and can be used once.",
     ignore:
       "If you did not request this code, please ignore this email and never share the code with anyone.",
-    footer: "Deal On It - your trusted marketplace",
+    footer: "DealOnIt - your trusted marketplace",
   },
 };
 
@@ -111,7 +111,7 @@ const buildOtpEmail = ({ to, otp, name = "", language = "en", config, env } = {}
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #e2e8f0;">
             <tr>
               <td style="background:#dc2626;padding:20px 24px;text-align:center;color:#ffffff;font-size:20px;font-weight:bold;">
-                Deal On It
+                DealOnIt
               </td>
             </tr>
             <tr>

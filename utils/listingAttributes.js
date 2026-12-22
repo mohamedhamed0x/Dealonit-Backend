@@ -11,7 +11,12 @@ const ANIMAL_TYPES = Object.freeze([
   "other",
 ]);
 
-const LISTING_CONDITIONS = Object.freeze(["new", "used"]);
+const STANDARD_CONDITIONS = Object.freeze(["new", "used"]);
+const PET_CONDITIONS = Object.freeze(["trained", "untrained"]);
+const LISTING_CONDITIONS = Object.freeze([
+  ...STANDARD_CONDITIONS,
+  ...PET_CONDITIONS,
+]);
 
 const normalizeText = (value) =>
   String(value || "")
@@ -62,13 +67,23 @@ const isPetCategory = (category) => {
 const isValidAnimalType = (value) =>
   ANIMAL_TYPES.includes(normalizeAnimalType(value));
 
+const isValidStandardCondition = (value) =>
+  STANDARD_CONDITIONS.includes(normalizeCondition(value));
+
+const isValidPetCondition = (value) =>
+  PET_CONDITIONS.includes(normalizeCondition(value));
+
 const isValidCondition = (value) =>
   LISTING_CONDITIONS.includes(normalizeCondition(value));
 
+const isValidConditionForCategory = (value, isPet) =>
+  isPet ? isValidPetCondition(value) : isValidStandardCondition(value);
+
 /**
  * Validate listing attributes based on the effective category.
- * Pets require a valid animalType and clear condition.
- * Non-pets require a valid condition and clear animalType.
+ * Pets require a valid animalType; their optional condition must be
+ * trained/untrained (legacy pet listings without a condition stay valid).
+ * Non-pets require a standard new/used condition and clear animalType.
  */
 const evaluateListingAttributes = ({ category, condition, animalType } = {}) => {
   const isPet = isPetCategory(category);
@@ -82,11 +97,23 @@ const evaluateListingAttributes = ({ category, condition, animalType } = {}) => 
         values: { animalType: undefined, condition: undefined },
       };
     }
+    const normalizedCondition = normalizeCondition(condition);
+    if (normalizedCondition && !isValidPetCondition(normalizedCondition)) {
+      return {
+        valid: false,
+        isPet: true,
+        errors: [{ param: "condition", key: "validation.petCondition" }],
+        values: { animalType: undefined, condition: undefined },
+      };
+    }
     return {
       valid: true,
       isPet: true,
       errors: [],
-      values: { animalType: normalizedAnimalType, condition: undefined },
+      values: {
+        animalType: normalizedAnimalType,
+        condition: normalizedCondition || undefined,
+      },
     };
   }
 
@@ -99,7 +126,7 @@ const evaluateListingAttributes = ({ category, condition, animalType } = {}) => 
       values: { animalType: undefined, condition: undefined },
     };
   }
-  if (!isValidCondition(normalizedCondition)) {
+  if (!isValidStandardCondition(normalizedCondition)) {
     return {
       valid: false,
       isPet: false,
@@ -117,6 +144,8 @@ const evaluateListingAttributes = ({ category, condition, animalType } = {}) => 
 
 module.exports = {
   ANIMAL_TYPES,
+  STANDARD_CONDITIONS,
+  PET_CONDITIONS,
   LISTING_CONDITIONS,
   normalizeText,
   normalizeAnimalType,
@@ -124,5 +153,8 @@ module.exports = {
   isPetCategory,
   isValidAnimalType,
   isValidCondition,
+  isValidStandardCondition,
+  isValidPetCondition,
+  isValidConditionForCategory,
   evaluateListingAttributes,
 };

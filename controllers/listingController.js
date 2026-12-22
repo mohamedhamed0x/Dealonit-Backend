@@ -189,7 +189,12 @@ exports.createListing = async (req, res, next) => {
           ? { coordinates: locationDetails.values.coordinates }
           : {}),
         ...(attributes.isPet
-          ? { animalType: attributes.values.animalType }
+          ? {
+              animalType: attributes.values.animalType,
+              ...(attributes.values.condition
+                ? { condition: attributes.values.condition }
+                : {}),
+            }
           : { condition: attributes.values.condition }),
       });
     } catch (err) {
@@ -226,7 +231,7 @@ exports.createListing = async (req, res, next) => {
     res.status(201).json({
       success: true,
       requiresPayment: listing.pricingModel === "PREPAID",
-      data: populatedListing,
+      data: serializeListingForViewer(populatedListing, req.user),
     });
   } catch (err) {
     next(err);
@@ -395,7 +400,7 @@ exports.updateListing = async (req, res, next) => {
     }
     if (attributes.isPet) {
       listing.animalType = attributes.values.animalType;
-      listing.condition = undefined;
+      listing.condition = attributes.values.condition;
     } else {
       listing.condition = attributes.values.condition;
       listing.animalType = undefined;
@@ -464,7 +469,10 @@ exports.updateListing = async (req, res, next) => {
       .populate("category")
       .populate("userId", "name email");
 
-    res.json({ success: true, data: updatedListing });
+    res.json({
+      success: true,
+      data: serializeListingForViewer(updatedListing, req.user),
+    });
   } catch (err) {
     next(err);
   }

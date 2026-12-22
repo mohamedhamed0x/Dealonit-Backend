@@ -8,6 +8,12 @@ exports.sendMessage = async (req, res, next) => {
       receiverId,
       message,
     });
+    if (typeof msg.populate === "function") {
+      await msg.populate([
+        { path: "senderId", select: "name" },
+        { path: "receiverId", select: "name" },
+      ]);
+    }
     res.status(201).json({ success: true, data: msg });
   } catch (err) {
     next(err);
@@ -22,7 +28,10 @@ exports.getChatHistory = async (req, res, next) => {
         { senderId: req.user._id, receiverId: userId },
         { senderId: userId, receiverId: req.user._id },
       ],
-    }).sort({ createdAt: 1 });
+    })
+      .populate("senderId", "name")
+      .populate("receiverId", "name")
+      .sort({ createdAt: 1 });
     res.json({ success: true, data: messages });
   } catch (err) {
     next(err);

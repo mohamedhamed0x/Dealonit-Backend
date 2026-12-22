@@ -3,6 +3,9 @@ const assert = require("node:assert/strict");
 const http = require("http");
 const jwt = require("jsonwebtoken");
 const { createClosureTestDoubles } = require("./_closureFakes");
+const {
+  OWNER_ONLY_PRICING_FIELDS,
+} = require("../utils/listingPrivacy");
 
 const SECRET = "pricing-routes-test-secret";
 process.env.JWT_SECRET = SECRET;
@@ -21,6 +24,7 @@ const fakeUsers = {
     email: "owner@example.com",
     role: "user",
     emailVerified: true,
+    favorites: [],
   },
   "u-other": {
     _id: "u-other",
@@ -28,6 +32,7 @@ const fakeUsers = {
     email: "other@example.com",
     role: "user",
     emailVerified: true,
+    favorites: [],
   },
   "u-admin": {
     _id: "u-admin",
@@ -35,7 +40,21 @@ const fakeUsers = {
     email: "admin@example.com",
     role: "ADMIN",
     emailVerified: true,
+    favorites: [],
   },
+};
+
+const buildFakeUser = (id) => {
+  const base = fakeUsers[String(id)];
+  if (!base) return null;
+  return {
+    ...base,
+    favorites: Array.isArray(base.favorites) ? [...base.favorites] : [],
+    async save() {
+      base.favorites = [...(this.favorites || [])];
+      return this;
+    },
+  };
 };
 
 const userModelPath = require.resolve("../models/User");
@@ -45,9 +64,29 @@ require.cache[userModelPath] = {
   loaded: true,
   exports: {
     findById(id) {
-      return {
-        select: async () => fakeUsers[String(id)] || null,
+      const resolve = () => buildFakeUser(id);
+      const query = {
+        select: async () => resolve(),
+        populate: async () => {
+          const doc = resolve();
+          if (!doc) return null;
+          doc.favorites = (doc.favorites || [])
+            .map((entry) => {
+              const listingId =
+                entry && typeof entry === "object" ? entry._id : entry;
+              return doubles.getListing(listingId);
+            })
+            .filter(Boolean);
+          return doc;
+        },
+        then: (onFulfilled, onRejected) =>
+          Promise.resolve(resolve()).then(onFulfilled, onRejected),
+        catch: (onRejected) =>
+          Promise.resolve(resolve()).catch(onRejected),
+        finally: (onFinally) =>
+          Promise.resolve(resolve()).finally(onFinally),
       };
+      return query;
     },
   },
 };
@@ -101,9 +140,10 @@ cacheModel("ListingClosure", doubles.ListingClosure);
 cacheModel("Payment", doubles.Payment);
 cacheModel("CommissionSetting", doubles.CommissionSetting);
 
-const originalFetch = global.fetch;
+const nodeFetchPath = require.resolve("node-fetch");
+const originalNodeFetch = require("node-fetch");
 let fetchCalls = [];
-global.fetch = async (url, options = {}) => {
+const mockFetch = async (url, options = {}) => {
   fetchCalls.push({ url, options });
   const body = JSON.parse(options.body);
   const number = fetchCalls.length;
@@ -122,10 +162,26 @@ global.fetch = async (url, options = {}) => {
     }),
   };
 };
+require.cache[nodeFetchPath].exports = mockFetch;
 
 const express = require("express");
 const listingRoutes = require("../routes/listings");
 const userRoutes = require("../routes/users");
+const adminRoutes = require("../routes/admin");
+
+const ioEmits = [];
+const fakeIo = {
+  emit(event, payload) {
+    ioEmits.push({ room: "broadcast", event, payload });
+  },
+  to(room) {
+    return {
+      emit(event, payload) {
+        ioEmits.push({ room, event, payload });
+      },
+    };
+  },
+};
 
 let server;
 let baseUrl;
@@ -188,10 +244,13 @@ const findListing = (predicate) =>
     .then((list) => list.find(predicate));
 
 test.before(async () => {
+  doubles.Listing.db = { readyState: 1 };
   const app = express();
+  app.set("io", fakeIo);
   app.use(express.json());
   app.use("/api/listings", listingRoutes);
   app.use("/api/users", userRoutes);
+  app.use("/api/admin", adminRoutes);
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
     return res.status(500).json({ success: false, error: err.message });
@@ -202,14 +261,18 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  global.fetch = originalFetch;
+  require.cache[nodeFetchPath].exports = originalNodeFetch;
   if (server) await new Promise((resolve) => server.close(resolve));
 });
 
 test.beforeEach(() => {
   doubles.reset();
   notifications.length = 0;
+  ioEmits.length = 0;
   fetchCalls = [];
+  for (const user of Object.values(fakeUsers)) {
+    user.favorites = [];
+  }
 });
 
 test("POST listing requires an explicit valid pricing model", async () => {
@@ -739,4 +802,412 @@ test("PREPAID sold closure route closes without payment or commission", async ()
   assert.equal(doubles.getListing("listing-prepaid-active").status, "closed");
   assert.equal(fetchCalls.length, 0);
   assert.equal(doubles.getPayments().length, 0);
+});
+
+const addProtectedListing = (overrides = {}) =>
+  doubles.addListing({
+    title: "Protected listing",
+    description: "Public description",
+    price: 1234,
+    status: "approved",
+    images: ["photo.jpg"],
+    userId: "u-owner",
+    category: "cat-cars",
+    condition: "used",
+    city: "riyadh",
+    pricingModel: "POST_SALE_COMMISSION",
+    prepaidPricing: {
+      baseAmountMinor: 10000,
+      vatRatePercent: 15,
+      vatAmountMinor: 1500,
+      totalAmountMinor: 11500,
+      currency: "SAR",
+      paidDays: 90,
+      freeDays: 10,
+      totalDays: 100,
+    },
+    amanahAcknowledged: true,
+    amanahAcknowledgedAt: new Date("2026-12-01T09:00:00.000Z"),
+    amanahAcknowledgementVersion: "amanah-v1",
+    activatedAt: new Date("2026-12-20T09:00:00.000Z"),
+    expiresAt: new Date("2027-03-30T09:00:00.000Z"),
+    prepaidPayment: "payment-protected",
+    ...overrides,
+  });
+
+const assertNoProtectedFields = (value, label) => {
+  for (const field of OWNER_ONLY_PRICING_FIELDS) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(value, field),
+      false,
+      `${label} must not expose ${field}`,
+    );
+  }
+};
+
+const assertProtectedAbsent = (listing, label) => {
+  assertNoProtectedFields(listing, label);
+  assert.ok(listing._id);
+  assert.ok(listing.title);
+  assert.ok(listing.price !== undefined);
+  assert.ok(listing.status);
+  assert.ok(Array.isArray(listing.images));
+};
+
+test("public collection and detail endpoints hide all owner-only pricing fields for anonymous, non-owner and admin viewers, while the owner keeps them", async () => {
+  const listing = addProtectedListing({ _id: "privacy-detail" });
+
+  for (const [label, options] of [
+    ["anonymous collection", {}],
+    ["non-owner collection", { token: otherToken }],
+    ["admin collection", { token: adminToken }],
+  ]) {
+    const res = await requestJson("GET", "/listings?limit=50", options);
+    assert.equal(res.status, 200);
+    const item = res.body.data.find((entry) => entry._id === listing._id);
+    assert.ok(item, `${label} should include the listing`);
+    assertProtectedAbsent(item, label);
+    assert.equal(Number(item.price), 1234);
+  }
+
+  for (const [label, options] of [
+    ["anonymous detail", {}],
+    ["non-owner detail", { token: otherToken }],
+    ["admin detail via public endpoint", { token: adminToken }],
+  ]) {
+    const res = await requestJson("GET", `/listings/${listing._id}`, options);
+    assert.equal(res.status, 200);
+    assertProtectedAbsent(res.body.data, label);
+    assert.equal(Number(res.body.data.price), 1234);
+    assert.equal(res.body.data.title, "Protected listing");
+  }
+
+  const ownerDetail = await requestJson("GET", `/listings/${listing._id}`, {
+    token: ownerToken,
+  });
+  assert.equal(ownerDetail.status, 200);
+  assert.equal(ownerDetail.body.data.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(ownerDetail.body.data.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(ownerDetail.body.data.amanahAcknowledged, true);
+  assert.equal(
+    ownerDetail.body.data.amanahAcknowledgedAt,
+    "2026-12-01T09:00:00.000Z",
+  );
+  assert.equal(ownerDetail.body.data.amanahAcknowledgementVersion, "amanah-v1");
+  assert.equal(
+    ownerDetail.body.data.activatedAt,
+    "2026-12-20T09:00:00.000Z",
+  );
+  assert.equal(ownerDetail.body.data.expiresAt, "2027-03-30T09:00:00.000Z");
+  assert.equal(ownerDetail.body.data.prepaidPayment, "payment-protected");
+});
+
+test("profile listings keep owner pricing for the owner and hide pending/prepaid details from anonymous, non-owner and admin viewers", async () => {
+  addProtectedListing({ _id: "profile-owner" });
+  addProtectedListing({
+    _id: "profile-pending-prepaid",
+    title: "Pending prepaid",
+    status: "pending",
+    pricingModel: "PREPAID",
+    activatedAt: null,
+    expiresAt: null,
+    prepaidPayment: null,
+  });
+  addProtectedListing({
+    _id: "profile-other",
+    title: "Other seller listing",
+    userId: "u-other",
+  });
+
+  for (const [label, options] of [
+    ["anonymous profile", {}],
+    ["non-owner profile", { token: otherToken }],
+    ["admin public profile", { token: adminToken }],
+  ]) {
+    const res = await requestJson("GET", "/users/u-owner/listings", options);
+    assert.equal(res.status, 200);
+    const ids = res.body.data.map((item) => item._id);
+    assert.ok(ids.includes("profile-owner"), `${label} sees public owner listing`);
+    assert.equal(
+      ids.includes("profile-pending-prepaid"),
+      false,
+      `${label} must not see unpaid prepaid listings`,
+    );
+    assert.equal(
+      ids.includes("profile-other"),
+      false,
+      `${label} must only see listings belonging to the requested profile`,
+    );
+    for (const item of res.body.data) {
+      assertProtectedAbsent(item, `${label} owner listing`);
+    }
+
+    const otherProfile = await requestJson("GET", "/users/u-other/listings", options);
+    assert.equal(otherProfile.status, 200);
+    const otherIds = otherProfile.body.data.map((item) => item._id);
+    assert.deepEqual(otherIds, ["profile-other"]);
+    if (label === "non-owner profile") {
+      // u-other is the owner of profile-other, so their own profile keeps
+      // their owner-only pricing metadata.
+      assert.equal(otherProfile.body.data[0].pricingModel, "POST_SALE_COMMISSION");
+      assert.equal(
+        otherProfile.body.data[0].prepaidPricing.totalAmountMinor,
+        11500,
+      );
+    } else {
+      assertProtectedAbsent(
+        otherProfile.body.data[0],
+        `${label} listing on another seller's profile`,
+      );
+    }
+  }
+
+  const ownerRes = await requestJson("GET", "/users/u-owner/listings", {
+    token: ownerToken,
+  });
+  assert.equal(ownerRes.status, 200);
+  const ownerIds = ownerRes.body.data.map((item) => item._id);
+  assert.ok(ownerIds.includes("profile-owner"));
+  assert.ok(ownerIds.includes("profile-pending-prepaid"));
+  const own = ownerRes.body.data.find((item) => item._id === "profile-owner");
+  assert.equal(own.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(own.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(own.amanahAcknowledged, true);
+  assert.equal(own.prepaidPayment, "payment-protected");
+  assert.ok(own.activatedAt);
+  assert.ok(own.expiresAt);
+});
+
+test("favorites serialize each listing for its own owner and exclude non-public listings", async () => {
+  addProtectedListing({ _id: "fav-own", title: "Owner favorite" });
+  addProtectedListing({
+    _id: "fav-other",
+    title: "Other favorite",
+    userId: "u-other",
+  });
+  addProtectedListing({
+    _id: "fav-closed",
+    title: "Closed favorite",
+    status: "closed",
+  });
+  addProtectedListing({
+    _id: "fav-pending-prepaid",
+    title: "Unpaid prepaid favorite",
+    status: "pending",
+    pricingModel: "PREPAID",
+    expiresAt: null,
+  });
+  addProtectedListing({
+    _id: "fav-expired-prepaid",
+    title: "Expired prepaid favorite",
+    status: "approved",
+    pricingModel: "PREPAID",
+    expiresAt: new Date(Date.now() - 86400000),
+  });
+
+  fakeUsers["u-owner"].favorites = [
+    "fav-own",
+    "fav-other",
+    "fav-closed",
+    "fav-pending-prepaid",
+    "fav-expired-prepaid",
+  ];
+  const ownerFavorites = await requestJson("GET", "/users/favorites", {
+    token: ownerToken,
+  });
+  assert.equal(ownerFavorites.status, 200);
+  assert.deepEqual(
+    ownerFavorites.body.data.map((item) => item._id).sort(),
+    ["fav-other", "fav-own"],
+  );
+  const ownFavorite = ownerFavorites.body.data.find(
+    (item) => item._id === "fav-own",
+  );
+  assert.equal(ownFavorite.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(ownFavorite.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(ownFavorite.amanahAcknowledged, true);
+  assert.equal(ownFavorite.prepaidPayment, "payment-protected");
+  assert.ok(ownFavorite.expiresAt);
+  const otherFavorite = ownerFavorites.body.data.find(
+    (item) => item._id === "fav-other",
+  );
+  assertProtectedAbsent(otherFavorite, "non-owner listing in owner favorites");
+  assert.equal(Number(otherFavorite.price), 1234);
+
+  fakeUsers["u-other"].favorites = ["fav-own"];
+  const otherFavorites = await requestJson("GET", "/users/favorites", {
+    token: otherToken,
+  });
+  assert.equal(otherFavorites.status, 200);
+  assert.equal(otherFavorites.body.data.length, 1);
+  assertProtectedAbsent(
+    otherFavorites.body.data[0],
+    "non-owner viewer favorites",
+  );
+  assert.equal(Number(otherFavorites.body.data[0].price), 1234);
+});
+
+test("create and update responses and Socket.IO listing events expose pricing only to the authorized owner", async () => {
+  const created = await requestJson("POST", "/listings", {
+    token: ownerToken,
+    body: validListingBody({
+      pricingModel: "POST_SALE_COMMISSION",
+      amanahAcknowledged: true,
+    }),
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.data.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(created.body.data.amanahAcknowledged, true);
+  assert.ok(created.body.data.amanahAcknowledgedAt);
+  assert.equal(created.body.data.amanahAcknowledgementVersion, "amanah-v1");
+
+  const newListingEmits = ioEmits.filter((entry) => entry.event === "newListing");
+  assert.equal(newListingEmits.length, 1);
+  assert.equal(newListingEmits[0].room, "broadcast");
+  const publicPayload = newListingEmits[0].payload.listing;
+  assertProtectedAbsent(publicPayload, "public newListing socket payload");
+  assert.equal(Number(publicPayload.price), 250);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(publicPayload, "amanahAcknowledged"),
+    false,
+  );
+
+  const adminNotificationEmits = ioEmits.filter(
+    (entry) => entry.event === "adminNotification",
+  );
+  assert.equal(adminNotificationEmits.length, 1);
+  assert.equal(adminNotificationEmits[0].room, "admins");
+  assertNoProtectedFields(
+    adminNotificationEmits[0].payload,
+    "adminNotification payload",
+  );
+  assert.equal(adminNotificationEmits[0].payload.type, "new_listing");
+  assert.equal(
+    typeof adminNotificationEmits[0].payload.listing,
+    "string",
+    "notifications must reference the listing by id rather than embed pricing data",
+  );
+  assert.equal(
+    JSON.stringify(adminNotificationEmits[0].payload).includes("11500"),
+    false,
+  );
+  assert.equal(
+    JSON.stringify(adminNotificationEmits[0].payload).includes("amanah"),
+    false,
+  );
+
+  const prepaid = await requestJson("POST", "/listings", {
+    token: ownerToken,
+    body: validListingBody({ pricingModel: "PREPAID" }),
+  });
+  assert.equal(prepaid.status, 201);
+  assert.equal(prepaid.body.data.pricingModel, "PREPAID");
+  assert.equal(prepaid.body.data.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(prepaid.body.data.status, "pending");
+  assert.equal(
+    ioEmits.filter((entry) => entry.event === "newListing").length,
+    1,
+    "unpaid prepaid listings must not be broadcast publicly",
+  );
+
+  addProtectedListing({ _id: "update-owner" });
+  const ownerUpdate = await requestJson("PUT", "/listings/update-owner", {
+    token: ownerToken,
+    body: { title: "Owner updated", category: "cat-cars", condition: "used" },
+  });
+  assert.equal(ownerUpdate.status, 200);
+  assert.equal(ownerUpdate.body.data.title, "Owner updated");
+  assert.equal(ownerUpdate.body.data.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(ownerUpdate.body.data.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(ownerUpdate.body.data.prepaidPayment, "payment-protected");
+  assert.ok(ownerUpdate.body.data.expiresAt);
+
+  const nonOwnerUpdate = await requestJson("PUT", "/listings/update-owner", {
+    token: otherToken,
+    body: { title: "Should fail", category: "cat-cars", condition: "used" },
+  });
+  assert.equal(nonOwnerUpdate.status, 403);
+
+  const adminUpdate = await requestJson("PUT", "/listings/update-owner", {
+    token: adminToken,
+    body: { title: "Admin updated", category: "cat-cars", condition: "used" },
+  });
+  assert.equal(adminUpdate.status, 200);
+  assert.equal(adminUpdate.body.data.title, "Admin updated");
+  assertProtectedAbsent(
+    adminUpdate.body.data,
+    "non-owner admin update response",
+  );
+  const storedAfterAdmin = doubles.getListing("update-owner");
+  assert.equal(storedAfterAdmin.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(storedAfterAdmin.prepaidPayment, "payment-protected");
+});
+
+test("admin listing endpoint returns financial data only to authorized admins", async () => {
+  addProtectedListing({ _id: "admin-listing", title: "Admin protected" });
+
+  const anonymous = await requestJson("GET", "/admin/listings");
+  assert.equal(anonymous.status, 401);
+
+  const nonAdmin = await requestJson("GET", "/admin/listings", {
+    token: otherToken,
+  });
+  assert.equal(nonAdmin.status, 403);
+
+  const admin = await requestJson("GET", "/admin/listings", {
+    token: adminToken,
+  });
+  assert.equal(admin.status, 200);
+  const item = admin.body.data.find((entry) => entry._id === "admin-listing");
+  assert.ok(item);
+  assert.equal(item.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(item.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(item.amanahAcknowledged, true);
+  assert.equal(item.prepaidPayment, "payment-protected");
+  assert.ok(item.activatedAt);
+  assert.ok(item.expiresAt);
+  assert.equal(item.financialSummary.pricingModel, "POST_SALE_COMMISSION");
+  assert.equal(item.financialSummary.prepaidPricing.totalAmountMinor, 11500);
+  assert.equal(item.financialSummary.amanahAcknowledged, true);
+  assert.ok(item.financialSummary.activatedAt);
+  assert.ok(item.financialSummary.expiresAt);
+});
+
+test("payment state remains restricted to the owner and authorized admin", async () => {
+  addProtectedListing({
+    _id: "payment-state-listing",
+    status: "pending",
+    pricingModel: "PREPAID",
+    activatedAt: null,
+    expiresAt: null,
+    prepaidPayment: null,
+  });
+
+  const anonymous = await requestJson(
+    "GET",
+    "/listings/payment-state-listing/payment-state",
+  );
+  assert.equal(anonymous.status, 401);
+
+  const other = await requestJson(
+    "GET",
+    "/listings/payment-state-listing/payment-state",
+    { token: otherToken },
+  );
+  assert.equal(other.status, 403);
+
+  for (const [label, token] of [
+    ["owner", ownerToken],
+    ["admin", adminToken],
+  ]) {
+    const res = await requestJson(
+      "GET",
+      "/listings/payment-state-listing/payment-state",
+      { token },
+    );
+    assert.equal(res.status, 200, `${label} payment state`);
+    assert.equal(res.body.data.listing.pricingModel, "PREPAID");
+    assert.equal(res.body.data.listing.prepaidPricing.totalAmountMinor, 11500);
+    assert.equal(res.body.data.listing.amanahAcknowledged, true);
+  }
 });

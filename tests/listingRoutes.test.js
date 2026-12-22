@@ -219,7 +219,7 @@ const validBase = {
 test("POST pets listing without animalType is rejected before creation", async () => {
   const res = await requestJson("POST", "/", {
     token,
-    body: { ...validBase, category: "cat-pets", condition: "new" },
+    body: { ...validBase, category: "cat-pets", condition: "trained" },
   });
   assert.equal(res.status, 400);
   assert.equal(res.body.success, false);
@@ -234,7 +234,7 @@ test("POST pets listing rejects an invalid animalType even if condition is valid
     body: {
       ...validBase,
       category: "cat-pets",
-      condition: "used",
+      condition: "trained",
       animalType: "dragon",
     },
   });
@@ -243,13 +243,13 @@ test("POST pets listing rejects an invalid animalType even if condition is valid
   assert.equal(createdPayloads.length, 0);
 });
 
-test("POST pets listing succeeds without condition and stores animalType separately", async () => {
+test("POST pets listing stores trained/untrained condition with animalType", async () => {
   const res = await requestJson("POST", "/", {
     token,
     body: {
       ...validBase,
       category: "cat-pets",
-      condition: "new",
+      condition: "trained",
       animalType: "cat",
     },
   });
@@ -257,11 +257,40 @@ test("POST pets listing succeeds without condition and stores animalType separat
   assert.equal(res.body.success, true);
   assert.equal(createdPayloads.length, 1);
   assert.equal(createdPayloads[0].animalType, "cat");
-  assert.equal(createdPayloads[0].condition, undefined);
-  assert.equal("condition" in createdPayloads[0], false);
+  assert.equal(createdPayloads[0].condition, "trained");
+
+  const untrained = await requestJson("POST", "/", {
+    token,
+    body: {
+      ...validBase,
+      category: "cat-pets",
+      condition: "untrained",
+      animalType: "dog",
+    },
+  });
+  assert.equal(untrained.status, 201);
+  assert.equal(createdPayloads[1].condition, "untrained");
 });
 
-test("POST pets listing accepts animalType when condition is omitted entirely", async () => {
+test("POST pets listing rejects new/used condition options", async () => {
+  for (const condition of ["new", "used"]) {
+    const res = await requestJson("POST", "/", {
+      token,
+      body: {
+        ...validBase,
+        category: "cat-pets",
+        condition,
+        animalType: "cat",
+      },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.errors[0].param, "condition");
+    assert.equal(res.body.errors[0].msg, "Condition must be trained or untrained");
+  }
+  assert.equal(createdPayloads.length, 0);
+});
+
+test("POST pets listing accepts animalType when condition is omitted for legacy compatibility", async () => {
   const res = await requestJson("POST", "/", {
     token,
     body: { ...validBase, category: "cat-pets", animalType: "bird" },
@@ -283,13 +312,15 @@ test("POST non-pet listing requires condition", async () => {
 });
 
 test("POST non-pet listing rejects invalid condition", async () => {
-  const res = await requestJson("POST", "/", {
-    token,
-    body: { ...validBase, category: "cat-cars", condition: "broken" },
-  });
-  assert.equal(res.status, 400);
-  assert.equal(res.body.errors[0].param, "condition");
-  assert.equal(res.body.errors[0].msg, "Condition must be new or used");
+  for (const condition of ["broken", "trained", "untrained"]) {
+    const res = await requestJson("POST", "/", {
+      token,
+      body: { ...validBase, category: "cat-cars", condition },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.errors[0].param, "condition");
+    assert.equal(res.body.errors[0].msg, "Condition must be new or used");
+  }
   assert.equal(createdPayloads.length, 0);
 });
 
@@ -342,14 +373,23 @@ test("PUT switching a non-pet listing to pets clears condition and requires anim
   assert.equal(doc.category, "cat-cars");
   assert.equal(doc.condition, "new");
 
-  const good = await requestJson("PUT", `/${doc._id}`, {
+  const missingPetCondition = await requestJson("PUT", `/${doc._id}`, {
     token,
     body: { category: "cat-pets", animalType: "dog" },
+  });
+  assert.equal(missingPetCondition.status, 400);
+  assert.equal(missingPetCondition.body.errors[0].param, "condition");
+  assert.equal(doc.category, "cat-cars");
+  assert.equal(doc.condition, "new");
+
+  const good = await requestJson("PUT", `/${doc._id}`, {
+    token,
+    body: { category: "cat-pets", animalType: "dog", condition: "trained" },
   });
   assert.equal(good.status, 200);
   assert.equal(doc.category, "cat-pets");
   assert.equal(doc.animalType, "dog");
-  assert.equal(doc.condition, undefined);
+  assert.equal(doc.condition, "trained");
 });
 
 test("PUT switching a pet listing to non-pet clears animalType and requires condition", async () => {

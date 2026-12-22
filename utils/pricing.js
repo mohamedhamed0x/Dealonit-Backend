@@ -1,5 +1,5 @@
 /**
- * Advertisement pricing rules for Deal On It.
+ * Advertisement pricing rules for DealOnIt.
  *
  * All amounts are stored as integer minor units (halalas) in SAR. No floating
  * point arithmetic is used for calculations.

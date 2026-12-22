@@ -71,10 +71,11 @@ cacheModel("CommissionSetting", doubles.CommissionSetting);
 const express = require("express");
 const listingRoutes = require("../routes/listings");
 
-const originalFetch = global.fetch;
+const nodeFetchPath = require.resolve("node-fetch");
+const originalNodeFetch = require("node-fetch");
 let fetchMode = "ok";
 let fetchCalls = [];
-global.fetch = async (url, options = {}) => {
+const mockFetch = async (url, options = {}) => {
   fetchCalls.push({ url, options });
   if (fetchMode === "network-error") {
     throw new TypeError("fetch failed");
@@ -106,6 +107,7 @@ global.fetch = async (url, options = {}) => {
     }),
   };
 };
+require.cache[nodeFetchPath].exports = mockFetch;
 
 let server;
 let baseUrl;
@@ -165,7 +167,7 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  global.fetch = originalFetch;
+  require.cache[nodeFetchPath].exports = originalNodeFetch;
   if (server) await new Promise((resolve) => server.close(resolve));
 });
 

@@ -11,7 +11,7 @@ const { Server } = require("socket.io");
 const rateLimit = require("express-rate-limit");
 const path = require("path");
 const fs = require("fs");
-const jwt = require("jsonwebtoken");
+const { registerSocketHandlers } = require("./socketHandlers");
 
 // Routes
 const authRoutes = require("./routes/auth");
@@ -132,59 +132,7 @@ app.use("/api/payments", paymentRoutes);
 app.use(errorHandler);
 
 // Socket.IO handlers
-io.on("connection", (socket) => {
-  console.log("Socket connected:", socket.id);
-
-  socket.on("join", (room) => {
-    if (room) {
-      socket.join(room);
-    }
-  });
-
-  socket.on("joinAdmin", async (token) => {
-    try {
-      if (!token || !JWT_SECRET) {
-        return;
-      }
-
-      const decoded = jwt.verify(token, JWT_SECRET);
-
-      const User = require("./models/User");
-
-      const user = await User.findById(decoded.id).select("role");
-
-      if (user && user.role === "admin") {
-        socket.join("admins");
-      }
-    } catch (err) {
-      console.error("Admin socket authentication failed");
-    }
-  });
-
-  socket.on("sendMessage", async (data) => {
-    try {
-      if (!data || !data.senderId || !data.receiverId || !data.message) {
-        return;
-      }
-
-      const Message = require("./models/Message");
-
-      const msg = await Message.create({
-        senderId: data.senderId,
-        receiverId: data.receiverId,
-        message: data.message,
-      });
-
-      io.to(data.receiverId).emit("newMessage", msg);
-    } catch (err) {
-      console.error("Socket message error:", err.message);
-    }
-  });
-
-  socket.on("disconnect", () => {
-    console.log("Socket disconnected:", socket.id);
-  });
-});
+registerSocketHandlers(io);
 
 // MongoDB connection and server startup
 async function startServer() {
