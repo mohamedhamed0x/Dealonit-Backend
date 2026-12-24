@@ -306,6 +306,160 @@ test("POST listing requires an explicit valid pricing model", async () => {
   assert.equal((await doubles.Listing.find({}).run()).length, 0);
 });
 
+test("POST and PUT listings enforce the 10 SAR minimum product price with localized errors", async () => {
+  const baseBody = (price) =>
+    validListingBody({
+      price,
+      pricingModel: "POST_SALE_COMMISSION",
+      amanahAcknowledged: true,
+    });
+
+  for (const [price, expectedMessage] of [
+    ["9.99", "The minimum product price is 10 SAR."],
+    ["0.01", "The minimum product price is 10 SAR."],
+    ["-5", "Value must be a number"],
+    ["abc", "Value must be a number"],
+  ]) {
+    const res = await requestJson("POST", "/listings", {
+      token: ownerToken,
+      body: baseBody(price),
+    });
+    assert.equal(res.status, 400, `POST price ${price}`);
+    assert.equal(res.body.success, false);
+    assert.equal(res.body.errors[0].param, "price");
+    assert.equal(res.body.errors[0].msg, expectedMessage);
+    assert.equal((await doubles.Listing.find({}).run()).length, 0);
+  }
+
+  const belowAr = await requestJson("POST", "/listings?lang=ar", {
+    token: ownerToken,
+    body: baseBody("9.99"),
+  });
+  assert.equal(belowAr.status, 400);
+  assert.equal(
+    belowAr.body.errors[0].msg,
+    "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+  );
+
+  const created = await requestJson("POST", "/listings", {
+    token: ownerToken,
+    body: baseBody("10"),
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.success, true);
+  assert.equal(created.body.data.status, "approved");
+
+  const above = await requestJson("POST", "/listings", {
+    token: ownerToken,
+    body: baseBody("10.01"),
+  });
+  assert.equal(above.status, 201);
+  assert.equal((await doubles.Listing.find({}).run()).length, 2);
+
+  doubles.addListing({
+    _id: "listing-update-price",
+    userId: "u-owner",
+    title: "Update price listing",
+    description: "Description",
+    price: 250,
+    category: "cat-cars",
+    condition: "used",
+    listingType: "sale",
+    city: "riyadh",
+    status: "approved",
+    pricingModel: "POST_SALE_COMMISSION",
+  });
+  for (const price of ["9.99", "0.49", "1"]) {
+    const update = await requestJson(
+      "PUT",
+      "/listings/listing-update-price",
+      {
+        token: ownerToken,
+        body: { price },
+      },
+    );
+    assert.equal(update.status, 400, `PUT price ${price}`);
+    assert.equal(update.body.errors[0].param, "price");
+    assert.equal(
+      update.body.errors[0].msg,
+      "The minimum product price is 10 SAR.",
+    );
+    assert.equal(doubles.getListing("listing-update-price").price, 250);
+  }
+
+  const updateBelowAr = await requestJson(
+    "PUT",
+    "/listings/listing-update-price?lang=ar",
+    { token: ownerToken, body: { price: "9.99" } },
+  );
+  assert.equal(updateBelowAr.status, 400);
+  assert.equal(
+    updateBelowAr.body.errors[0].msg,
+    "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+  );
+
+  const updateAtMinimum = await requestJson(
+    "PUT",
+    "/listings/listing-update-price",
+    { token: ownerToken, body: { price: "10" } },
+  );
+  assert.equal(updateAtMinimum.status, 200);
+  assert.equal(doubles.getListing("listing-update-price").price, "10");
+
+  const updateAbove = await requestJson(
+    "PUT",
+    "/listings/listing-update-price",
+    { token: ownerToken, body: { price: "10.01" } },
+  );
+  assert.equal(updateAbove.status, 200);
+  assert.equal(doubles.getListing("listing-update-price").price, "10.01");
+});
+
+test("admin approval rejects publishing listings priced below 10 SAR", async () => {
+  doubles.addListing({
+    _id: "admin-low-price",
+    userId: "u-owner",
+    title: "Low price pending",
+    price: "9.99",
+    status: "pending",
+    pricingModel: "POST_SALE_COMMISSION",
+  });
+  const res = await requestJson("PUT", "/admin/listings/admin-low-price/approved", {
+    token: adminToken,
+  });
+  assert.equal(res.status, 400);
+  assert.equal(res.body.code, "PRODUCT_PRICE_BELOW_MINIMUM");
+  assert.equal(res.body.message, "The minimum product price is 10 SAR.");
+  assert.equal(doubles.getListing("admin-low-price").status, "pending");
+
+  const arabic = await requestJson(
+    "PUT",
+    "/admin/listings/admin-low-price/approved?lang=ar",
+    { token: adminToken },
+  );
+  assert.equal(arabic.status, 400);
+  assert.equal(
+    arabic.body.message,
+    "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+  );
+
+  doubles.addListing({
+    _id: "admin-min-price",
+    userId: "u-owner",
+    title: "Minimum price pending",
+    price: "10",
+    status: "pending",
+    pricingModel: "POST_SALE_COMMISSION",
+  });
+  const approved = await requestJson(
+    "PUT",
+    "/admin/listings/admin-min-price/approved",
+    { token: adminToken },
+  );
+  assert.equal(approved.status, 200);
+  assert.equal(doubles.getListing("admin-min-price").status, "approved");
+});
+
 test("PREPAID listing is created pending with stored breakdown and stays unpublished until payment", async () => {
   const res = await requestJson("POST", "/listings", {
     token: ownerToken,
@@ -533,6 +687,7 @@ test("prepaid payment endpoint requires auth, ownership and creates or reuses th
     _id: "listing-prepaid",
     userId: "u-owner",
     title: "Prepaid car",
+    price: 250,
     status: "pending",
     pricingModel: "PREPAID",
     prepaidPricing: {
@@ -627,6 +782,50 @@ test("prepaid payment endpoint requires auth, ownership and creates or reuses th
     { token: adminToken },
   );
   assert.equal(stateAdmin.status, 200);
+});
+
+test("prepaid payment initiation rejects legacy unpaid listings priced below 10 SAR without creating a payment", async () => {
+  doubles.addListing({
+    _id: "listing-prepaid-low",
+    userId: "u-owner",
+    title: "Legacy low price prepaid",
+    price: "9.99",
+    status: "pending",
+    pricingModel: "PREPAID",
+    prepaidPricing: {
+      baseAmountMinor: 10000,
+      vatRatePercent: 15,
+      vatAmountMinor: 1500,
+      totalAmountMinor: 11500,
+      currency: "SAR",
+      paidDays: 90,
+      freeDays: 10,
+      totalDays: 100,
+    },
+  });
+
+  const res = await requestJson(
+    "POST",
+    "/listings/listing-prepaid-low/prepaid-payment",
+    { token: ownerToken },
+  );
+  assert.equal(res.status, 400);
+  assert.equal(res.body.code, "PRODUCT_PRICE_BELOW_MINIMUM");
+  assert.equal(res.body.message, "The minimum product price is 10 SAR.");
+
+  const arabic = await requestJson(
+    "POST",
+    "/listings/listing-prepaid-low/prepaid-payment?lang=ar",
+    { token: ownerToken },
+  );
+  assert.equal(arabic.status, 400);
+  assert.equal(
+    arabic.body.message,
+    "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+  );
+  assert.equal(doubles.getPayments().length, 0);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(doubles.getListing("listing-prepaid-low").status, "pending");
 });
 
 test("PUT cannot change pricingModel and paid prepaid listings cannot be deleted", async () => {
@@ -768,6 +967,46 @@ test("POST_SALE closure route validates sale price and confirmation, then comput
   assert.equal(duplicate.status, 409);
   assert.equal(duplicate.body.code, "CLOSURE_PAYMENT_PENDING");
   assert.equal(fetchCalls.length, 1);
+});
+
+test("POST_SALE closure route enforces the 1 SAR minimum and ignores client-supplied amount fields", async () => {
+  doubles.addListing({
+    _id: "listing-sale-min",
+    userId: "u-owner",
+    title: "Low price sale",
+    price: 50,
+    status: "approved",
+    pricingModel: "POST_SALE_COMMISSION",
+    amanahAcknowledged: true,
+    amanahAcknowledgedAt: new Date("2026-12-01T09:00:00.000Z"),
+  });
+
+  const created = await requestJson(
+    "POST",
+    "/listings/listing-sale-min/closure",
+    {
+      token: ownerToken,
+      body: {
+        sold: true,
+        salePrice: "50.00",
+        saleConfirmed: true,
+        // Tampered client amounts must never affect the backend calculation.
+        commissionAmountMinor: 1,
+        amountMinor: 1,
+        commissionRatePercent: 50,
+      },
+    },
+  );
+  assert.equal(created.status, 201);
+  assert.equal(created.body.data.closure.actualSalePriceMinor, 5000);
+  assert.equal(created.body.data.closure.commissionAmountMinor, 100);
+  assert.equal(created.body.data.closure.minimumCommissionApplied, true);
+  assert.equal(created.body.data.payment.amountMinor, 100);
+  assert.equal(created.body.data.payment.commissionAmountMinor, 100);
+  assert.equal(created.body.data.payment.minimumCommissionApplied, true);
+  const providerBody = JSON.parse(fetchCalls[0].options.body);
+  assert.equal(providerBody.InvoiceValue, 1);
+  assert.equal(providerBody.DisplayCurrencyIso, "SAR");
 });
 
 test("PREPAID sold closure route closes without payment or commission", async () => {

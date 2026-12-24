@@ -16,8 +16,10 @@ const {
 } = require("../utils/listingImage");
 const {
   AMANAH_ACKNOWLEDGEMENT_VERSION,
+  MIN_PRODUCT_PRICE_MINOR,
   buildPrepaidPricingSnapshot,
   isValidPricingModel,
+  parseSarAmountToMinor,
 } = require("../utils/pricing");
 const {
   serializeListingForViewer,
@@ -71,6 +73,13 @@ const attributeErrorResponse = (req, res, errors) =>
     })),
   });
 
+const productPriceError = (value) => {
+  const priceMinor = parseSarAmountToMinor(value);
+  if (priceMinor === null) return "validation.number";
+  if (priceMinor < MIN_PRODUCT_PRICE_MINOR) return "validation.priceMinimum";
+  return null;
+};
+
 // Helper for pagination and sorting
 function getPagination(req) {
   const page = parseInt(req.query.page, 10) || 1;
@@ -89,6 +98,12 @@ exports.createListing = async (req, res, next) => {
   try {
     const { title, description, price, condition, listingType, location, category, city } =
       req.body;
+    const priceError = productPriceError(price);
+    if (priceError) {
+      return attributeErrorResponse(req, res, [
+        { param: "price", key: priceError },
+      ]);
+    }
     if (!city || !String(city).trim()) {
       return attributeErrorResponse(req, res, [
         { param: "city", key: "validation.cityRequired" },
@@ -319,6 +334,15 @@ exports.updateListing = async (req, res, next) => {
       .json({ success: false, errors: validationErrors(req, errors) });
 
   try {
+    if (req.body.price !== undefined) {
+      const priceError = productPriceError(req.body.price);
+      if (priceError) {
+        return attributeErrorResponse(req, res, [
+          { param: "price", key: priceError },
+        ]);
+      }
+    }
+
     const listing = await Listing.findById(req.params.id);
     if (!listing) {
       return res

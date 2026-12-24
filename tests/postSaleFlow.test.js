@@ -106,6 +106,7 @@ test("POST_SALE commission closure computes 1% of actual sale price in halalas a
   assert.equal(closure.commissionRatePercent, 1);
   // 150050 * 1% = 1500.5 -> half-up 1501 halalas (15.01 SAR)
   assert.equal(closure.commissionAmountMinor, 1501);
+  assert.equal(closure.minimumCommissionApplied, false);
   assert.equal(closure.commissionCurrency, "SAR");
   assert.equal(closure.commissionSetting, null);
   assert.equal(closure.commissionVersion, null);
@@ -117,6 +118,7 @@ test("POST_SALE commission closure computes 1% of actual sale price in halalas a
   assert.equal(payment.salePriceMinor, 150050);
   assert.equal(payment.commissionRatePercent, 1);
   assert.equal(payment.commissionAmountMinor, 1501);
+  assert.equal(payment.minimumCommissionApplied, false);
   assert.equal(payment.paymentPurpose, "SALE_COMMISSION");
   assert.equal(payment.pricingModel, "POST_SALE_COMMISSION");
   assert.equal(payment.activeAttempt, true);
@@ -181,7 +183,6 @@ test("POST_SALE closure requires explicit confirmation and a positive SAR sale p
     "abc",
     "10.123",
     "1,500",
-    "0.49",
     0,
     -5,
   ]) {
@@ -193,6 +194,82 @@ test("POST_SALE closure requires explicit confirmation and a positive SAR sale p
   }
   assert.equal(invalid.doubles.getClosures().length, 0);
   assert.equal(invalid.doubles.getPayments().length, 0);
+});
+
+test("POST_SALE commission is clamped to the 1 SAR minimum and flags only raw amounts below 1 SAR", async () => {
+  for (const [salePrice, expectedCommission, expectedMinimumApplied] of [
+    ["0.49", 100, true],
+    ["50.00", 100, true],
+    ["99.49", 100, true],
+    ["99.50", 100, false],
+    ["100.00", 100, false],
+    ["150.00", 150, false],
+  ]) {
+    const ctx = setup();
+    const result = await initiateSaleClosure(
+      saleInput({ salePrice }),
+      ctx.deps,
+    );
+    assert.equal(
+      result.closure.commissionAmountMinor,
+      expectedCommission,
+      `closure ${salePrice}`,
+    );
+    assert.equal(
+      result.payment.amountMinor,
+      expectedCommission,
+      `payment ${salePrice}`,
+    );
+    assert.equal(
+      result.payment.commissionAmountMinor,
+      expectedCommission,
+      `payment commission ${salePrice}`,
+    );
+    assert.equal(
+      result.closure.minimumCommissionApplied,
+      expectedMinimumApplied,
+      `closure flag ${salePrice}`,
+    );
+    assert.equal(
+      result.payment.minimumCommissionApplied,
+      expectedMinimumApplied,
+      `payment flag ${salePrice}`,
+    );
+    assert.equal(
+      ctx.provider.calls[0].amountMinor,
+      expectedCommission,
+      `invoice amount ${salePrice}`,
+    );
+  }
+});
+
+test("retry of a legacy failed POST_SALE closure below the minimum recomputes 1 SAR from the immutable sale price", async () => {
+  const ctx = setup();
+  await ctx.doubles.ListingClosure.create({
+    listing: LISTING_ID,
+    user: OWNER_ID,
+    closureType: "sold",
+    status: "payment_failed",
+    pricingModel: "POST_SALE_COMMISSION",
+    actualSalePriceMinor: 49,
+    commissionRatePercent: 1,
+    commissionAmountMinor: 1,
+    commissionCurrency: "SAR",
+    commissionSetting: null,
+    commissionVersion: null,
+  });
+
+  const retry = await initiateSaleClosure(
+    saleInput({ salePrice: "0.49" }),
+    ctx.deps,
+  );
+  assert.equal(retry.closure.actualSalePriceMinor, 49);
+  assert.equal(retry.closure.commissionAmountMinor, 100);
+  assert.equal(retry.closure.minimumCommissionApplied, true);
+  assert.equal(retry.payment.amountMinor, 100);
+  assert.equal(retry.payment.commissionAmountMinor, 100);
+  assert.equal(retry.payment.minimumCommissionApplied, true);
+  assert.equal(ctx.provider.calls[0].amountMinor, 100);
 });
 
 test("POST_SALE closure rejects duplicate attempts while payment is awaiting or pending", async () => {
@@ -259,6 +336,7 @@ test("failed POST_SALE payment keeps listing open, preserves record and retries 
   assert.equal(retry.closure.status, "awaiting_payment");
   assert.equal(retry.closure.actualSalePriceMinor, 150050);
   assert.equal(retry.closure.commissionAmountMinor, 1501);
+  assert.equal(retry.closure.minimumCommissionApplied, false);
   assert.notEqual(retry.payment._id, first.payment._id);
   assert.equal(retry.payment.amountMinor, 1501);
   assert.equal(retry.payment.salePriceMinor, 150050);
@@ -285,6 +363,7 @@ test("failed POST_SALE payment keeps listing open, preserves record and retries 
   assert.equal(paid.closure.actualSalePriceMinor, 150050);
   assert.equal(paid.closure.commissionRatePercent, 1);
   assert.equal(paid.closure.commissionAmountMinor, 1501);
+  assert.equal(paid.closure.minimumCommissionApplied, false);
   assert.equal(paid.listing.status, "closed");
   assert.equal(ctx.doubles.getListing(LISTING_ID).status, "closed");
   assert.equal(ctx.doubles.getPayments().length, 2);
@@ -488,5 +567,7 @@ test("legacy listings without pricingModel keep the historical fixed-commission 
   assert.equal(result.payment.amountMinor, 5050);
   assert.equal(result.payment.paymentPurpose, undefined);
   assert.equal(result.closure.actualSalePriceMinor ?? null, null);
+  assert.equal(result.closure.minimumCommissionApplied ?? null, null);
+  assert.equal(result.payment.minimumCommissionApplied ?? null, null);
   assert.equal(ctx.doubles.getListing(LISTING_ID).status, "approved");
 });

@@ -15,6 +15,10 @@ const {
   MAX_DETAILED_ADDRESS_LENGTH,
   evaluateLocationDetails,
 } = require("../utils/locationDetails");
+const {
+  MIN_PRODUCT_PRICE_MINOR,
+  parseSarAmountToMinor,
+} = require("../utils/pricing");
 
 const {
   createListing,
@@ -63,6 +67,15 @@ const resolveAttributeContext = async (req, res, next) => {
   } catch (err) {
     return next(err);
   }
+};
+
+const productPriceValidator = (value) => {
+  const priceMinor = parseSarAmountToMinor(value);
+  if (priceMinor === null) throw new Error("validation.number");
+  if (priceMinor < MIN_PRODUCT_PRICE_MINOR) {
+    throw new Error("validation.priceMinimum");
+  }
+  return true;
 };
 
 const locationDetailsValidators = [
@@ -141,7 +154,7 @@ router.post(
   resolveAttributeContext,
   [
     body("title").notEmpty().withMessage("validation.required"),
-    body("price").isNumeric().withMessage("validation.number"),
+    body("price").custom(productPriceValidator),
     body("category").notEmpty().withMessage("validation.required"),
     body("listingType")
       .isIn(["sale", "rent"])
@@ -175,7 +188,7 @@ router.put(
   resolveAttributeContext,
   [
     body("title").optional().notEmpty(),
-    body("price").optional().isNumeric(),
+    body("price").optional().custom(productPriceValidator),
     body("listingType")
       .optional()
       .isIn(["sale", "rent"])

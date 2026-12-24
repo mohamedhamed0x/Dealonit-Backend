@@ -125,7 +125,7 @@ test("admin approve, reject and delete cannot alter closed listings", async () =
 
 test("admin moderation still works on non-closed listings", async () => {
   docs.clear();
-  const pending = makeListing({ status: "pending" });
+  const pending = makeListing({ status: "pending", price: 250 });
   const approved = await invoke(approveListing, {
     params: { listingId: pending._id },
   });
@@ -143,6 +143,37 @@ test("admin moderation still works on non-closed listings", async () => {
   });
   assert.equal(deleted.statusCode, 200);
   assert.equal(docs.has(pending._id), false);
+});
+
+test("admin cannot publish a listing priced below 10 SAR", async () => {
+  docs.clear();
+  const below = makeListing({ status: "pending", price: "9.99" });
+  const res = await invoke(approveListing, {
+    params: { listingId: below._id },
+  });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.code, "PRODUCT_PRICE_BELOW_MINIMUM");
+  assert.equal(res.body.message, "The minimum product price is 10 SAR.");
+  assert.equal(docs.get(below._id).status, "pending");
+
+  const arabic = await invoke(approveListing, {
+    params: { listingId: below._id },
+    query: { lang: "ar" },
+  });
+  assert.equal(arabic.statusCode, 400);
+  assert.equal(
+    arabic.body.message,
+    "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+  );
+  assert.equal(docs.get(below._id).status, "pending");
+
+  const atMinimum = makeListing({ status: "pending", price: "10" });
+  const approved = await invoke(approveListing, {
+    params: { listingId: atMinimum._id },
+  });
+  assert.equal(approved.statusCode, 200);
+  assert.equal(docs.get(atMinimum._id).status, "approved");
 });
 
 test("admin cannot publish an unpaid prepaid listing without verified payment", async () => {

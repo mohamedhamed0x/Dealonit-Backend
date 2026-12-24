@@ -86,6 +86,12 @@ const ListingClosureSchema = new mongoose.Schema(
         message: "Post-sale commission rate must be 1%",
       },
     },
+    // True only when the rounded 1% raw commission was below 1 SAR and the
+    // 1 SAR minimum was applied. Legacy records may leave this unset.
+    minimumCommissionApplied: {
+      type: Boolean,
+      default: null,
+    },
     commissionSetting: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "CommissionSetting",

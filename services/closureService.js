@@ -11,7 +11,9 @@ const {
   PRICING_CURRENCY,
   buildPrepaidPricingSnapshot,
   calculatePostSaleCommission,
+  calculatePostSaleCommissionFromMinor,
   computePrepaidExpiryDate,
+  isValidProductPrice,
 } = require("../utils/pricing");
 const {
   createPaymentLogger,
@@ -137,6 +139,11 @@ const CLOSURE_ERROR_DEFINITIONS = Object.freeze({
     key: "closure.prepaidAlreadyActivated",
     message: "This prepaid listing is already activated and paid",
   },
+  PRODUCT_PRICE_BELOW_MINIMUM: {
+    status: 400,
+    key: "validation.priceMinimum",
+    message: "The minimum product price is 10 SAR.",
+  },
 });
 
 class ClosureError extends Error {
@@ -248,6 +255,10 @@ const serializeClosure = (doc) => {
       raw.commissionRatePercent === undefined
         ? null
         : raw.commissionRatePercent,
+    minimumCommissionApplied:
+      typeof raw.minimumCommissionApplied === "boolean"
+        ? raw.minimumCommissionApplied
+        : null,
     commissionSetting: raw.commissionSetting
       ? String(raw.commissionSetting)
       : null,
@@ -294,6 +305,10 @@ const serializePayment = (doc) => {
       raw.commissionAmountMinor === undefined
         ? null
         : raw.commissionAmountMinor,
+    minimumCommissionApplied:
+      typeof raw.minimumCommissionApplied === "boolean"
+        ? raw.minimumCommissionApplied
+        : null,
     currency: raw.currency || "SAR",
     status: raw.status || null,
     invoiceId: raw.invoiceId || null,
@@ -514,6 +529,7 @@ const initiatePostSaleCommissionClosure = async (
     let previousClosureStatus = null;
     let salePriceMinor;
     let commissionAmountMinor;
+    let minimumCommissionApplied;
 
     if (closure) {
       log.info("payment.closure.lookup.completed", {
@@ -538,13 +554,18 @@ const initiatePostSaleCommissionClosure = async (
         throw new ClosureError("CLOSURE_PAYMENT_PENDING");
       }
       const snapshotSalePrice = Number(closure.actualSalePriceMinor);
-      const snapshotCommission = Number(closure.commissionAmountMinor);
       if (
         !Number.isSafeInteger(snapshotSalePrice) ||
-        snapshotSalePrice <= 0 ||
-        !Number.isSafeInteger(snapshotCommission) ||
-        snapshotCommission <= 0
+        snapshotSalePrice <= 0
       ) {
+        throw new ClosureError("PAYMENT_STATE_CONFLICT");
+      }
+      // Recompute the retry snapshot from the immutable sale price so legacy
+      // failed/canceled closures below the 1 SAR minimum are corrected before
+      // creating another MyFatoorah invoice.
+      const expectedCommission =
+        calculatePostSaleCommissionFromMinor(snapshotSalePrice);
+      if (!expectedCommission) {
         throw new ClosureError("PAYMENT_STATE_CONFLICT");
       }
       if (hasSalePriceInput) {
@@ -554,7 +575,9 @@ const initiatePostSaleCommissionClosure = async (
         }
       }
       salePriceMinor = snapshotSalePrice;
-      commissionAmountMinor = snapshotCommission;
+      commissionAmountMinor = expectedCommission.commissionAmountMinor;
+      minimumCommissionApplied =
+        expectedCommission.minimumCommissionApplied;
       previousClosureStatus = closure.status;
       log.info("payment.closure.retry_eligible", {
         stage: "preparation",
@@ -574,6 +597,7 @@ const initiatePostSaleCommissionClosure = async (
       }
       salePriceMinor = calculated.salePriceMinor;
       commissionAmountMinor = calculated.commissionAmountMinor;
+      minimumCommissionApplied = calculated.minimumCommissionApplied;
     }
 
     if (saleConfirmed !== true) {
@@ -600,7 +624,14 @@ const initiatePostSaleCommissionClosure = async (
           listing: listing._id,
           status: { $in: ["payment_failed", "payment_canceled"] },
         },
-        { $set: { status: "awaiting_payment", lastAttemptAt: now } },
+        {
+          $set: {
+            status: "awaiting_payment",
+            lastAttemptAt: now,
+            commissionAmountMinor,
+            minimumCommissionApplied,
+          },
+        },
         { new: true },
       );
       if (!claimed) {
@@ -620,6 +651,7 @@ const initiatePostSaleCommissionClosure = async (
           pricingModel: "POST_SALE_COMMISSION",
           actualSalePriceMinor: salePriceMinor,
           commissionRatePercent: 1,
+          minimumCommissionApplied,
           commissionSetting: null,
           commissionAmountMinor,
           commissionCurrency: PRICING_CURRENCY,
@@ -672,6 +704,7 @@ const initiatePostSaleCommissionClosure = async (
         salePriceMinor: snapshotSalePrice,
         commissionRatePercent: 1,
         commissionAmountMinor: snapshotCommission,
+        minimumCommissionApplied,
       });
       attemptLog.info("payment.record.saved", {
         stage: "preparation",
@@ -921,6 +954,9 @@ const initiatePrepaidPayment = async (
     }
     if (listing.status !== "pending") {
       throw new ClosureError("LISTING_NOT_ACTIVE");
+    }
+    if (!isValidProductPrice(listing.price)) {
+      throw new ClosureError("PRODUCT_PRICE_BELOW_MINIMUM");
     }
     log.info("payment.request.listing_check.completed", {
       stage: "validation",

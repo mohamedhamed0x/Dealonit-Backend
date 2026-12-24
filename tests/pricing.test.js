@@ -111,17 +111,63 @@ test("parseSarAmountToMinor rejects zero, negative, non-numeric and over-precisi
   }
 });
 
-test("1% post-sale commission uses integer halalas with half-up rounding", () => {
+test("1% post-sale commission uses integer halalas with half-up rounding and a 1 SAR minimum", () => {
+  assert.equal(pricing.MIN_POST_SALE_COMMISSION_MINOR, 100);
   assert.equal(pricing.computePostSaleCommissionMinor(10000), 100);
   assert.equal(pricing.computePostSaleCommissionMinor(10050), 101);
   assert.equal(pricing.computePostSaleCommissionMinor(10049), 100);
-  assert.equal(pricing.computePostSaleCommissionMinor(5000), 50);
-  assert.equal(pricing.computePostSaleCommissionMinor(99), 1);
-  // 0.49 SAR -> 0.49 halala, rounds down below one halala and is rejected.
-  assert.equal(pricing.computePostSaleCommissionMinor(49), null);
+  // Raw 1% is below 100 halalas, so the payable amount is clamped to 100.
+  assert.equal(pricing.computePostSaleCommissionMinor(5000), 100);
+  assert.equal(pricing.computePostSaleCommissionMinor(9949), 100);
+  assert.equal(pricing.computePostSaleCommissionMinor(9950), 100);
+  assert.equal(pricing.computePostSaleCommissionMinor(99), 100);
+  assert.equal(pricing.computePostSaleCommissionMinor(49), 100);
   for (const value of [0, -100, 10.5, null, undefined, NaN]) {
     assert.equal(pricing.computePostSaleCommissionMinor(value), null);
   }
+});
+
+test("minimum commission applied flag is true only when raw rounded commission is below 1 SAR", () => {
+  const below = pricing.calculatePostSaleCommissionFromMinor(9949);
+  assert.deepEqual(below, {
+    salePriceMinor: 9949,
+    commissionRatePercent: 1,
+    rawCommissionAmountMinor: 99,
+    commissionAmountMinor: 100,
+    minimumCommissionApplied: true,
+    currency: "SAR",
+  });
+
+  // 99.50 SAR * 1% = 0.995 SAR -> rounds half-up to exactly 1.00 SAR, so the
+  // amount equals the minimum but the minimum-applied flag stays false.
+  const exact = pricing.calculatePostSaleCommissionFromMinor(9950);
+  assert.equal(exact.rawCommissionAmountMinor, 100);
+  assert.equal(exact.commissionAmountMinor, 100);
+  assert.equal(exact.minimumCommissionApplied, false);
+
+  const above = pricing.calculatePostSaleCommissionFromMinor(10050);
+  assert.equal(above.rawCommissionAmountMinor, 101);
+  assert.equal(above.commissionAmountMinor, 101);
+  assert.equal(above.minimumCommissionApplied, false);
+
+  const verySmallSale = pricing.calculatePostSaleCommission("0.49");
+  assert.equal(verySmallSale.rawCommissionAmountMinor, 0);
+  assert.equal(verySmallSale.commissionAmountMinor, 100);
+  assert.equal(verySmallSale.minimumCommissionApplied, true);
+});
+
+test("product price minimum is 10 SAR with exact boundary validation", () => {
+  assert.equal(pricing.MIN_PRODUCT_PRICE_MINOR, 1000);
+  assert.equal(pricing.isValidProductPrice("9.99"), false);
+  assert.equal(pricing.isValidProductPrice("0.01"), false);
+  assert.equal(pricing.isValidProductPrice("10"), true);
+  assert.equal(pricing.isValidProductPrice("10.00"), true);
+  assert.equal(pricing.isValidProductPrice("10.01"), true);
+  assert.equal(pricing.isValidProductPrice(10), true);
+  assert.equal(pricing.isValidProductPrice(10.01), true);
+  assert.equal(pricing.isValidProductPrice("9.999"), false);
+  assert.equal(pricing.isValidProductPrice("abc"), false);
+  assert.equal(pricing.isValidProductPrice(""), false);
 });
 
 test("calculatePostSaleCommission uses the actual sale price, not the advertised price", () => {
@@ -129,11 +175,12 @@ test("calculatePostSaleCommission uses the actual sale price, not the advertised
   assert.deepEqual(result, {
     salePriceMinor: 150050,
     commissionRatePercent: 1,
+    rawCommissionAmountMinor: 1501,
     // 150050 halalas * 1% = 1500.5 halalas -> half-up to 1501 halalas
     commissionAmountMinor: 1501,
+    minimumCommissionApplied: false,
     currency: "SAR",
   });
-  assert.equal(pricing.calculatePostSaleCommission("0.49"), null);
   assert.equal(pricing.calculatePostSaleCommission(""), null);
   assert.equal(pricing.calculatePostSaleCommission("12.345"), null);
 });
@@ -199,6 +246,8 @@ test("new pricing and closure error messages are localized in Arabic and English
     "pricing.paymentPreserved",
     "pricing.prepaidPaymentRequired",
     "payment.prepaidPaymentCreated",
+    "validation.priceMinimum",
+    "pricing.minimumCommissionApplied",
   ];
   for (const key of keys) {
     const ar = translate({ query: { lang: "ar" } }, key);
@@ -210,4 +259,20 @@ test("new pricing and closure error messages are localized in Arabic and English
     assert.notEqual(ar, en, `${key} translated`);
     assert.match(ar, /[\u0600-\u06FF]/, `${key} arabic script`);
   }
+  assert.equal(
+    translate({ query: { lang: "ar" } }, "validation.priceMinimum"),
+    "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+  );
+  assert.equal(
+    translate({ query: { lang: "en" } }, "validation.priceMinimum"),
+    "The minimum product price is 10 SAR.",
+  );
+  assert.equal(
+    translate({ query: { lang: "ar" } }, "pricing.minimumCommissionApplied"),
+    "الحد الأدنى للعمولة هو 1 ريال سعودي.",
+  );
+  assert.equal(
+    translate({ query: { lang: "en" } }, "pricing.minimumCommissionApplied"),
+    "The minimum commission is 1 SAR.",
+  );
 });

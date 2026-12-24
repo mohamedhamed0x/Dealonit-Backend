@@ -101,6 +101,10 @@ const PaymentSchema = new mongoose.Schema(
     salePriceMinor: optionalMinor,
     commissionRatePercent: optionalPercent,
     commissionAmountMinor: optionalMinor,
+    minimumCommissionApplied: {
+      type: Boolean,
+      default: null,
+    },
     // Guards concurrent attempts for one listing/purpose. Legacy payment
     // documents leave this unset and are unaffected by the partial index.
     activeAttempt: {

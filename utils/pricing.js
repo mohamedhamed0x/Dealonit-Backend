@@ -12,11 +12,18 @@
  * POST_SALE_COMMISSION (Amanah):
  *   zero upfront payment
  *   1% of the actual selling price declared by the seller at sold closure
- *   commissionMinor = half-up rounding of salePriceMinor / 100
+ *   raw commissionMinor = half-up rounding of salePriceMinor / 100
+ *   payable commissionMinor = max(100 halalas = 1.00 SAR, raw commission)
+ *   The 1.00 SAR minimum applies only to this 1% post-sale commission option.
+ *
+ * Product listings require a minimum advertised price of 1000 halalas = 10 SAR.
  */
 
 const PRICING_MODELS = Object.freeze(["PREPAID", "POST_SALE_COMMISSION"]);
 const PRICING_CURRENCY = "SAR";
+
+const MIN_PRODUCT_PRICE_MINOR = 1000;
+const MIN_POST_SALE_COMMISSION_MINOR = 100;
 
 const PREPAID_BASE_AMOUNT_MINOR = 10000;
 const PREPAID_VAT_RATE_PERCENT = 15;
@@ -70,31 +77,62 @@ const parseSarAmountToMinor = (value) => {
 };
 
 /**
- * 1% commission in halalas with half-up rounding to the nearest halala.
- * commissionMinor = floor((salePriceMinor + 50) / 100)
- * Returns null when the amount is invalid or rounds below one halala.
+ * Product prices must parse as positive SAR with at most two decimals and be
+ * at least the 10 SAR minimum.
  */
-const computePostSaleCommissionMinor = (salePriceMinor) => {
+const isValidProductPrice = (value) => {
+  const priceMinor = parseSarAmountToMinor(value);
+  return priceMinor !== null && priceMinor >= MIN_PRODUCT_PRICE_MINOR;
+};
+
+const computeRawPostSaleCommissionMinor = (salePriceMinor) => {
   if (!Number.isSafeInteger(salePriceMinor) || salePriceMinor <= 0) {
     return null;
   }
-  const commissionMinor = Math.floor((salePriceMinor + 50) / 100);
-  return Number.isSafeInteger(commissionMinor) && commissionMinor >= 1
-    ? commissionMinor
-    : null;
+  const rawCommissionMinor = Math.floor((salePriceMinor + 50) / 100);
+  return Number.isSafeInteger(rawCommissionMinor) ? rawCommissionMinor : null;
+};
+
+/**
+ * Payable 1% post-sale commission in halalas:
+ *   raw = floor((salePriceMinor + 50) / 100)
+ *   payable = max(100, raw)
+ * Returns null when the sale price is invalid.
+ */
+const computePostSaleCommissionMinor = (salePriceMinor) => {
+  const rawCommissionMinor = computeRawPostSaleCommissionMinor(salePriceMinor);
+  if (rawCommissionMinor === null) return null;
+  return Math.max(MIN_POST_SALE_COMMISSION_MINOR, rawCommissionMinor);
+};
+
+/**
+ * Full post-sale commission breakdown. `minimumCommissionApplied` is true only
+ * when the rounded 1% raw commission is below 100 halalas and is clamped to the
+ * 1.00 SAR minimum. A raw commission that equals exactly 100 halalas (1.00 SAR)
+ * is displayed normally without the minimum-applied flag.
+ */
+const calculatePostSaleCommissionFromMinor = (salePriceMinor) => {
+  const rawCommissionAmountMinor =
+    computeRawPostSaleCommissionMinor(salePriceMinor);
+  if (rawCommissionAmountMinor === null) return null;
+  return {
+    salePriceMinor,
+    commissionRatePercent: POST_SALE_COMMISSION_RATE_PERCENT,
+    rawCommissionAmountMinor,
+    commissionAmountMinor: Math.max(
+      MIN_POST_SALE_COMMISSION_MINOR,
+      rawCommissionAmountMinor,
+    ),
+    minimumCommissionApplied:
+      rawCommissionAmountMinor < MIN_POST_SALE_COMMISSION_MINOR,
+    currency: PRICING_CURRENCY,
+  };
 };
 
 const calculatePostSaleCommission = (salePriceInput) => {
   const salePriceMinor = parseSarAmountToMinor(salePriceInput);
   if (salePriceMinor === null) return null;
-  const commissionAmountMinor = computePostSaleCommissionMinor(salePriceMinor);
-  if (commissionAmountMinor === null) return null;
-  return {
-    salePriceMinor,
-    commissionRatePercent: POST_SALE_COMMISSION_RATE_PERCENT,
-    commissionAmountMinor,
-    currency: PRICING_CURRENCY,
-  };
+  return calculatePostSaleCommissionFromMinor(salePriceMinor);
 };
 
 const computePrepaidExpiryDate = (activatedAt) => {
@@ -123,6 +161,8 @@ const formatMinorAsSar = (amountMinor) => {
 module.exports = {
   PRICING_MODELS,
   PRICING_CURRENCY,
+  MIN_PRODUCT_PRICE_MINOR,
+  MIN_POST_SALE_COMMISSION_MINOR,
   PREPAID_BASE_AMOUNT_MINOR,
   PREPAID_VAT_RATE_PERCENT,
   PREPAID_VAT_AMOUNT_MINOR,
@@ -135,8 +175,10 @@ module.exports = {
   DAY_MS,
   buildPrepaidPricingSnapshot,
   isValidPricingModel,
+  isValidProductPrice,
   parseSarAmountToMinor,
   computePostSaleCommissionMinor,
+  calculatePostSaleCommissionFromMinor,
   calculatePostSaleCommission,
   computePrepaidExpiryDate,
   isPrepaidListingExpired,

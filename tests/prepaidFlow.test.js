@@ -151,6 +151,61 @@ test("repeating prepaid payment initiation while pending reuses the same invoice
   assert.equal(ctx.doubles.getPayments().length, 1);
 });
 
+test("prepaid payment initiation rejects listings priced below 10 SAR", async () => {
+  for (const price of ["9.99", 9.99, 0, null]) {
+    const ctx = setup({ listing: { price } });
+    await assert.rejects(
+      () =>
+        initiatePrepaidPayment(
+          { listingId: LISTING_ID, userId: OWNER_ID },
+          ctx.deps,
+        ),
+      (error) => assertCode(error, "PRODUCT_PRICE_BELOW_MINIMUM"),
+      String(price),
+    );
+    assert.equal(ctx.doubles.getPayments().length, 0);
+    assert.equal(ctx.provider.calls.length, 0);
+  }
+  const tenSar = setup({ listing: { price: 10 } });
+  const created = await initiatePrepaidPayment(
+    { listingId: LISTING_ID, userId: OWNER_ID },
+    tenSar.deps,
+  );
+  assert.equal(created.payment.amountMinor, 11500);
+});
+
+test("verified paid prepaid payment still activates an existing legacy low-price pending listing", async () => {
+  const ctx = setup({ listing: { price: 9.99, status: "pending" } });
+  const payment = await ctx.doubles.Payment.create({
+    user: OWNER_ID,
+    listing: LISTING_ID,
+    closure: null,
+    paymentPurpose: "LISTING_ACTIVATION",
+    pricingModel: "PREPAID",
+    internalReference: "PREPAID-LEGACY-LOW-PRICE",
+    provider: "myfatoorah",
+    environment: "sandbox",
+    amountMinor: 11500,
+    currency: "SAR",
+    status: "pending",
+    invoiceId: "invoice-legacy-low-price",
+    invoiceUrl: "https://checkout.myfatoorah.test/pay/legacy",
+    baseAmountMinor: 10000,
+    vatRatePercent: 15,
+    vatAmountMinor: 1500,
+  });
+  const applied = await applyProviderStatus(
+    {
+      paymentId: payment._id,
+      providerStatus: paidStatus(payment),
+    },
+    ctx.deps,
+  );
+  assert.equal(applied.outcome, "paid");
+  assert.equal(applied.listing.status, "approved");
+  assert.equal(ctx.doubles.getListing(LISTING_ID).status, "approved");
+});
+
 test("prepaid payment initiation enforces ownership, listing state and pricing model", async () => {
   const ctx = setup();
   await assert.rejects(

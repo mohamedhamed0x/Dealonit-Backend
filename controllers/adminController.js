@@ -2,6 +2,7 @@ const Listing = require("../models/Listing");
 const Payment = require("../models/Payment");
 const ListingClosure = require("../models/ListingClosure");
 const { translate } = require("../utils/i18n");
+const { isValidProductPrice } = require("../utils/pricing");
 const {
   serializeClosure,
   serializePayment,
@@ -122,6 +123,17 @@ const prepaidPaymentRequiredResponse = (req, res) =>
     ),
   });
 
+const productPriceBelowMinimumResponse = (req, res) =>
+  res.status(400).json({
+    success: false,
+    code: "PRODUCT_PRICE_BELOW_MINIMUM",
+    message: translate(
+      req,
+      "validation.priceMinimum",
+      "The minimum product price is 10 SAR.",
+    ),
+  });
+
 exports.deleteListing = async (req, res, next) => {
   try {
     const listing = await Listing.findById(req.params.listingId);
@@ -169,6 +181,12 @@ exports.approveListing = async (req, res, next) => {
       listing.status !== "approved"
     ) {
       return prepaidPaymentRequiredResponse(req, res);
+    }
+    if (
+      listing.status !== "approved" &&
+      !isValidProductPrice(listing.price)
+    ) {
+      return productPriceBelowMinimumResponse(req, res);
     }
 
     listing.status = "approved";

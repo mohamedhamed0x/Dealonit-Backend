@@ -23,6 +23,14 @@ const messages = {
     ar: "يجب أن تكون القيمة رقمًا",
     en: "Value must be a number",
   },
+  "validation.priceMinimum": {
+    ar: "أقل سعر مسموح للمنتج هو 10 ريال سعودي.",
+    en: "The minimum product price is 10 SAR.",
+  },
+  "pricing.minimumCommissionApplied": {
+    ar: "الحد الأدنى للعمولة هو 1 ريال سعودي.",
+    en: "The minimum commission is 1 SAR.",
+  },
   "validation.condition": {
     ar: "الحالة يجب أن تكون جديد أو مستعمل",
     en: "Condition must be new or used",

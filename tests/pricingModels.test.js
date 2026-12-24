@@ -154,12 +154,14 @@ test("Payment stores prepaid breakdown and post-sale commission snapshots", asyn
     salePriceMinor: 150050,
     commissionRatePercent: 1,
     commissionAmountMinor: 1501,
+    minimumCommissionApplied: false,
     closure: LISTING_ID,
   });
   await postSale.validate();
   assert.equal(postSale.salePriceMinor, 150050);
   assert.equal(postSale.commissionRatePercent, 1);
   assert.equal(postSale.commissionAmountMinor, 1501);
+  assert.equal(postSale.minimumCommissionApplied, false);
   assert.equal(String(postSale.closure), LISTING_ID);
 });
 
@@ -213,6 +215,7 @@ test("ListingClosure supports POST_SALE_COMMISSION sold closures with a 1% snaps
     actualSalePriceMinor: 150050,
     commissionRatePercent: 1,
     commissionAmountMinor: 1501,
+    minimumCommissionApplied: false,
     commissionCurrency: "SAR",
     commissionSetting: null,
     commissionVersion: null,
@@ -220,6 +223,7 @@ test("ListingClosure supports POST_SALE_COMMISSION sold closures with a 1% snaps
   await valid.validate();
   assert.equal(valid.actualSalePriceMinor, 150050);
   assert.equal(valid.commissionRatePercent, 1);
+  assert.equal(valid.minimumCommissionApplied, false);
   assert.equal(valid.commissionVersion, null);
 
   for (const overrides of [
