@@ -8,6 +8,8 @@
  * dedicated, admin-authorized endpoints.
  */
 
+const { normalizeVerificationStatus } = require("./verificationStatus");
+
 const OWNER_ONLY_PRICING_FIELDS = Object.freeze([
   "pricingModel",
   "prepaidPricing",
@@ -57,14 +59,42 @@ const isListingOwner = (listing, viewer) => {
   return String(ownerId) === String(viewerId);
 };
 
+/**
+ * Seller account verification is public information that must always reflect
+ * the backend-stored value. When the listing owner is populated, normalize the
+ * status through the same validator used by the verification workflow so an
+ * arbitrary or missing value can only be exposed as "unverified".
+ */
+const withSellerVerificationStatus = (listing) => {
+  const owner = listing.userId;
+  if (
+    !owner ||
+    typeof owner !== "object" ||
+    Array.isArray(owner) ||
+    typeof owner._bsontype === "string" ||
+    owner._id === undefined ||
+    owner._id === null
+  ) {
+    return listing;
+  }
+  return {
+    ...listing,
+    userId: {
+      ...owner,
+      verificationStatus: normalizeVerificationStatus(owner.verificationStatus),
+    },
+  };
+};
+
 const serializeListingForViewer = (listing, viewer) => {
   const plain = toPlainListing(listing);
   if (!plain) return plain;
-  if (isListingOwner(plain, viewer)) return plain;
+  const safeListing = withSellerVerificationStatus(plain);
+  if (isListingOwner(safeListing, viewer)) return safeListing;
   for (const field of OWNER_ONLY_PRICING_FIELDS) {
-    delete plain[field];
+    delete safeListing[field];
   }
-  return plain;
+  return safeListing;
 };
 
 const serializeListingsForViewer = (listings, viewer) =>

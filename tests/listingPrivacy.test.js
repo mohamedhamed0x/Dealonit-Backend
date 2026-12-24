@@ -94,6 +94,48 @@ test("serialization does not mutate the source listing or Mongoose-like document
   assert.equal(ownerResult.pricingModel, "POST_SALE_COMMISSION");
 });
 
+test("serialization exposes only backend-validated seller verification status", () => {
+  const verified = serializeListingForViewer(
+    {
+      ...sampleListing(),
+      userId: { _id: "owner-1", name: "Owner", verificationStatus: "verified" },
+    },
+    null,
+  );
+  assert.equal(verified.userId.verificationStatus, "verified");
+
+  for (const rawStatus of ["pending", "rejected", "unverified", "VERIFIED!", null, undefined]) {
+    const normalized = serializeListingForViewer(
+      {
+        ...sampleListing(),
+        userId: { _id: "owner-1", name: "Owner", verificationStatus: rawStatus },
+      },
+      null,
+    );
+    assert.equal(
+      normalized.userId.verificationStatus,
+      rawStatus === "pending" || rawStatus === "rejected"
+        ? rawStatus
+        : "unverified",
+    );
+  }
+
+  const unpopulated = serializeListingForViewer(sampleListing(), null);
+  assert.equal(unpopulated.userId.verificationStatus, "unverified");
+  assert.equal(sampleListing().userId.verificationStatus, undefined);
+
+  const objectIdLike = {
+    _bsontype: "ObjectId",
+    toString: () => "owner-object-id",
+  };
+  const withObjectId = serializeListingForViewer(
+    { ...sampleListing(), userId: objectIdLike },
+    null,
+  );
+  assert.equal(withObjectId.userId, objectIdLike);
+  assert.equal("verificationStatus" in withObjectId, false);
+});
+
 test("serializeListingsForViewer filters each listing independently", () => {
   const listings = [
     { _id: "a", userId: "u1", pricingModel: "PREPAID", price: 10 },

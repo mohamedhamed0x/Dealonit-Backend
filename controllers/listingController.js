@@ -24,6 +24,10 @@ const {
   serializeListingsForViewer,
 } = require("../utils/listingPrivacy");
 
+// Only public seller fields are exposed. verificationStatus is backend-managed
+// and normalized during serialization.
+const LISTING_OWNER_FIELDS = "name email verificationStatus";
+
 /**
  * Public visibility:
  * - Legacy listings (no pricingModel) keep the historical rule: every status
@@ -204,7 +208,7 @@ exports.createListing = async (req, res, next) => {
 
     const populatedListing = await Listing.findById(listing._id)
       .populate("category")
-      .populate("userId", "name email");
+      .populate("userId", LISTING_OWNER_FIELDS);
 
     // Prepaid listings stay unpublished until a verified payment activates
     // them, so they are not announced as public new listings yet.
@@ -268,7 +272,7 @@ exports.getListings = async (req, res, next) => {
     const total = await Listing.countDocuments(filter);
     const listings = await Listing.find(filter)
       .populate("category")
-      .populate("userId", "name email")
+      .populate("userId", LISTING_OWNER_FIELDS)
       .sort(sortObj)
       .skip(skip)
       .limit(limit);
@@ -290,7 +294,7 @@ exports.getListing = async (req, res, next) => {
       ...publicVisibilityFilter(),
     })
       .populate("category")
-      .populate("userId", "name email");
+      .populate("userId", LISTING_OWNER_FIELDS);
 
     if (!listing) {
       return res
@@ -467,7 +471,7 @@ exports.updateListing = async (req, res, next) => {
     }
     const updatedListing = await Listing.findById(listing._id)
       .populate("category")
-      .populate("userId", "name email");
+      .populate("userId", LISTING_OWNER_FIELDS);
 
     res.json({
       success: true,

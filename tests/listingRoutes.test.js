@@ -12,6 +12,7 @@ const user = {
   email: "owner@example.com",
   role: "user",
   emailVerified: true,
+  verificationStatus: "unverified",
 };
 
 const userModelPath = require.resolve("../models/User");
@@ -704,11 +705,17 @@ test("PUT ignores protected fields and still forbids non-owner updates", async (
   });
   const res = await requestJson("PUT", `/${doc._id}`, {
     token,
-    body: { userId: "attacker", status: "rejected", condition: "new" },
+    body: {
+      userId: "attacker",
+      status: "rejected",
+      verificationStatus: "verified",
+      condition: "new",
+    },
   });
   assert.equal(res.status, 200);
   assert.equal(doc.userId, "user-1");
   assert.equal(doc.status, "approved");
+  assert.equal(doc.verificationStatus, undefined);
   assert.equal(doc.condition, "new");
 
   const other = seedListing({
@@ -721,6 +728,38 @@ test("PUT ignores protected fields and still forbids non-owner updates", async (
     body: { title: "Hijack" },
   });
   assert.equal(forbidden.status, 403);
+});
+
+test("unverified sellers can still publish and update listings", async () => {
+  assert.equal(user.verificationStatus, "unverified");
+  const created = await requestJson("POST", "/", {
+    token,
+    body: {
+      ...validBase,
+      category: "cat-cars",
+      condition: "used",
+      city: "riyadh",
+      verificationStatus: "verified",
+    },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(createdPayloads.length, 1);
+  assert.equal(createdPayloads[0].status, "approved");
+  assert.equal(createdPayloads[0].verificationStatus, undefined);
+
+  const doc = seedListing({
+    category: "cat-cars",
+    condition: "used",
+    city: "riyadh",
+    userId: "user-1",
+    status: "approved",
+  });
+  const updated = await requestJson("PUT", `/${doc._id}`, {
+    token,
+    body: { title: "Unverified seller update" },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(doc.title, "Unverified seller update");
 });
 
 test("PUT and DELETE reject closed listings to preserve closure records", async () => {

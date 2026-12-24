@@ -6,6 +6,8 @@ const {
   serializeListingsForViewer,
 } = require("../utils/listingPrivacy");
 
+const LISTING_OWNER_FIELDS = "name email verificationStatus";
+
 exports.getProfile = async (req, res, next) => {
   try {
     res.json({ success: true, data: req.user });
@@ -65,6 +67,7 @@ exports.getUserListings = async (req, res, next) => {
     };
     const listings = await Listing.find(filter)
       .populate("category")
+      .populate("userId", LISTING_OWNER_FIELDS)
       .sort({ createdAt: -1 });
     res.json({
       success: true,
@@ -97,7 +100,10 @@ exports.getFavorites = async (req, res, next) => {
   try {
     const user = await User.findById(req.user._id).populate({
       path: "favorites",
-      populate: { path: "category" },
+      populate: [
+        { path: "category" },
+        { path: "userId", select: LISTING_OWNER_FIELDS },
+      ],
     });
     // Closed, rejected, unpaid prepaid and expired prepaid listings are not
     // publicly visible and must not leak through a user's favorites list.
