@@ -10,6 +10,11 @@
 
 const { normalizeVerificationStatus } = require("./verificationStatus");
 
+// Public listing responses may only expose these seller fields. Contact phone
+// is intentionally public so buyers can call the seller; email, password,
+// verification documents, OTP fields and other account data must never leak.
+const PUBLIC_SELLER_FIELDS = Object.freeze(["_id", "name", "phone"]);
+
 const OWNER_ONLY_PRICING_FIELDS = Object.freeze([
   "pricingModel",
   "prepaidPricing",
@@ -61,9 +66,12 @@ const isListingOwner = (listing, viewer) => {
 
 /**
  * Seller account verification is public information that must always reflect
- * the backend-stored value. When the listing owner is populated, normalize the
- * status through the same validator used by the verification workflow so an
- * arbitrary or missing value can only be exposed as "unverified".
+ * the backend-stored value. When the listing owner is populated, whitelist the
+ * public seller fields (id, name, phone) and normalize the verification status
+ * through the same validator used by the verification workflow so an
+ * arbitrary or missing value can only be exposed as "unverified". Everything
+ * else on the user document (email, credentials, identity/OTP data) is
+ * stripped defensively even if a query populates too much.
  */
 const withSellerVerificationStatus = (listing) => {
   const owner = listing.userId;
@@ -71,18 +79,22 @@ const withSellerVerificationStatus = (listing) => {
     !owner ||
     typeof owner !== "object" ||
     Array.isArray(owner) ||
-    typeof owner._bsontype === "string" ||
-    owner._id === undefined ||
-    owner._id === null
+    typeof owner._bsontype === "string"
   ) {
     return listing;
   }
+  const safeOwner = {};
+  for (const field of PUBLIC_SELLER_FIELDS) {
+    if (owner[field] !== undefined && owner[field] !== null) {
+      safeOwner[field] = owner[field];
+    }
+  }
+  safeOwner.verificationStatus = normalizeVerificationStatus(
+    owner.verificationStatus,
+  );
   return {
     ...listing,
-    userId: {
-      ...owner,
-      verificationStatus: normalizeVerificationStatus(owner.verificationStatus),
-    },
+    userId: safeOwner,
   };
 };
 
@@ -103,6 +115,7 @@ const serializeListingsForViewer = (listings, viewer) =>
     : listings;
 
 module.exports = {
+  PUBLIC_SELLER_FIELDS,
   OWNER_ONLY_PRICING_FIELDS,
   getListingOwnerId,
   isListingOwner,

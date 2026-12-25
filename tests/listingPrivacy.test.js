@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
+  PUBLIC_SELLER_FIELDS,
   OWNER_ONLY_PRICING_FIELDS,
   getListingOwnerId,
   isListingOwner,
@@ -134,6 +135,86 @@ test("serialization exposes only backend-validated seller verification status", 
   );
   assert.equal(withObjectId.userId, objectIdLike);
   assert.equal("verificationStatus" in withObjectId, false);
+});
+
+test("serialized seller exposes phone and strips private account fields", () => {
+  assert.deepEqual([...PUBLIC_SELLER_FIELDS].sort(), ["_id", "name", "phone"]);
+
+  const listing = {
+    ...sampleListing(),
+    userId: {
+      _id: "owner-1",
+      name: "Owner",
+      phone: "0501234567",
+      email: "private@example.com",
+      password: "hashed-password",
+      emailVerified: true,
+      role: "admin",
+      favorites: ["listing-1"],
+      verificationStatus: "verified",
+      verificationRejectionReason: "private reason",
+      verificationDocuments: [{ path: "private/id.jpg" }],
+      otpHash: "otp-hash",
+      phoneVerified: true,
+    },
+  };
+
+  for (const viewer of [null, { _id: "owner-1" }]) {
+    const result = serializeListingForViewer(listing, viewer);
+    assert.deepEqual(Object.keys(result.userId).sort(), [
+      "_id",
+      "name",
+      "phone",
+      "verificationStatus",
+    ]);
+    assert.equal(result.userId.phone, "0501234567");
+    assert.equal(result.userId.verificationStatus, "verified");
+    assert.equal(result.userId.email, undefined);
+    assert.equal(result.userId.password, undefined);
+    assert.equal(result.userId.emailVerified, undefined);
+    assert.equal(result.userId.role, undefined);
+    assert.equal(result.userId.verificationRejectionReason, undefined);
+    assert.equal(result.userId.verificationDocuments, undefined);
+    assert.equal(result.userId.otpHash, undefined);
+    assert.equal(result.userId.phoneVerified, undefined);
+    assert.equal(result.userId.favorites, undefined);
+  }
+
+  const noIdOwner = serializeListingForViewer(
+    {
+      ...sampleListing(),
+      userId: {
+        name: "Owner Without Id",
+        phone: "0507654321",
+        email: "hidden@example.com",
+        otpHash: "otp-hash",
+      },
+    },
+    null,
+  );
+  assert.deepEqual(noIdOwner.userId, {
+    name: "Owner Without Id",
+    phone: "0507654321",
+    verificationStatus: "unverified",
+  });
+
+  const missingPhone = serializeListingForViewer(
+    {
+      ...sampleListing(),
+      userId: { _id: "owner-2", name: "No Phone", phone: "", email: "x@y.z" },
+    },
+    null,
+  );
+  assert.equal(missingPhone.userId.phone, "");
+  assert.equal("email" in missingPhone.userId, false);
+  assert.equal(
+    "phone" in
+      serializeListingForViewer(
+        { ...sampleListing(), userId: { _id: "owner-3", name: "No Phone" } },
+        null,
+      ).userId,
+    false,
+  );
 });
 
 test("serializeListingsForViewer filters each listing independently", () => {

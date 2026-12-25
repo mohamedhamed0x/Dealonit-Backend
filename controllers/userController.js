@@ -1,12 +1,18 @@
 const { validationResult } = require("express-validator");
 const User = require("../models/User");
 const Listing = require("../models/Listing");
-const { validationErrors } = require("../utils/i18n");
+const { validationErrors, translate } = require("../utils/i18n");
+const {
+  normalizeSaudiPhone,
+  isValidSaudiPhone,
+} = require("../utils/saudiPhone");
 const {
   serializeListingsForViewer,
 } = require("../utils/listingPrivacy");
 
-const LISTING_OWNER_FIELDS = "name email verificationStatus";
+// Public seller fields only: phone is shown for buyer contact, while email and
+// other account fields are never exposed through listing responses.
+const LISTING_OWNER_FIELDS = "name phone verificationStatus";
 
 exports.getProfile = async (req, res, next) => {
   try {
@@ -27,6 +33,26 @@ exports.updateProfile = async (req, res, next) => {
     const updates = {};
     for (const field of allowed) {
       if (req.body[field] !== undefined) updates[field] = req.body[field];
+    }
+    if (updates.phone !== undefined) {
+      if (updates.phone !== null && typeof updates.phone !== "string") {
+        return res.status(400).json({
+          success: false,
+          errors: [
+            { param: "phone", msg: translate(req, "validation.phone") },
+          ],
+        });
+      }
+      const normalizedPhone = normalizeSaudiPhone(updates.phone);
+      if (normalizedPhone && !isValidSaudiPhone(normalizedPhone)) {
+        return res.status(400).json({
+          success: false,
+          errors: [
+            { param: "phone", msg: translate(req, "validation.phone") },
+          ],
+        });
+      }
+      updates.phone = normalizedPhone;
     }
     const user = await User.findByIdAndUpdate(req.user._id, updates, {
       new: true,

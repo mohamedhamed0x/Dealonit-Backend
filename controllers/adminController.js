@@ -78,7 +78,7 @@ exports.getAdminListings = async (req, res, next) => {
   try {
     const listings = await Listing.find()
       .populate("category")
-      .populate("userId", "name email")
+      .populate("userId", "name email phone")
       .sort({ createdAt: -1 });
     const plainListings = (listings || []).map(serializeListing);
     const enriched = await attachFinancialSummaries(plainListings);
@@ -104,7 +104,7 @@ exports.rejectListing = async (req, res, next) => {
 
     const rejectedListing = await Listing.findById(listing._id)
       .populate("category")
-      .populate("userId", "name email");
+      .populate("userId", "name email phone");
 
     res.json({ success: true, data: rejectedListing });
   } catch (err) {
@@ -194,7 +194,7 @@ exports.approveListing = async (req, res, next) => {
 
     const approvedListing = await Listing.findById(listing._id)
       .populate("category")
-      .populate("userId", "name email");
+      .populate("userId", "name email phone");
 
     res.json({
       success: true,

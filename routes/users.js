@@ -13,6 +13,7 @@ const {
 } = require("../controllers/verificationController");
 const { protect, optionalProtect } = require("../middleware/auth");
 const { identityUpload } = require("../config/identityUpload");
+const { isValidSaudiPhone } = require("../utils/saudiPhone");
 
 const router = express.Router();
 
@@ -35,7 +36,7 @@ router.put(
       .withMessage("validation.phone")
       .bail()
       .trim()
-      .custom((value) => value === "" || /^05\d{8}$/.test(value))
+      .custom((value) => value === "" || isValidSaudiPhone(value))
       .withMessage("validation.phone"),
   ],
   updateProfile,

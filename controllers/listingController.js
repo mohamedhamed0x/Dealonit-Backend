@@ -26,9 +26,10 @@ const {
   serializeListingsForViewer,
 } = require("../utils/listingPrivacy");
 
-// Only public seller fields are exposed. verificationStatus is backend-managed
-// and normalized during serialization.
-const LISTING_OWNER_FIELDS = "name email verificationStatus";
+// Only public seller fields are exposed. Email and other account data are
+// intentionally omitted; verificationStatus is backend-managed and normalized
+// during serialization.
+const LISTING_OWNER_FIELDS = "name phone verificationStatus";
 
 /**
  * Public visibility:
