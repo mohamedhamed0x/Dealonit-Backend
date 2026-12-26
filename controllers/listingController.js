@@ -81,13 +81,21 @@ const productPriceError = (value) => {
   return null;
 };
 
+const DEFAULT_PAGE_SIZE = 10;
+const MAX_PAGE_SIZE = 50;
+
 // Helper for pagination and sorting
 function getPagination(req) {
-  const page = parseInt(req.query.page, 10) || 1;
-  const limit = parseInt(req.query.limit, 10) || 10;
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(
+    Math.max(parseInt(req.query.limit, 10) || DEFAULT_PAGE_SIZE, 1),
+    MAX_PAGE_SIZE,
+  );
   const skip = (page - 1) * limit;
   return { page, limit, skip };
 }
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 exports.createListing = async (req, res, next) => {
   const errors = validationResult(req);
@@ -275,15 +283,22 @@ exports.getListings = async (req, res, next) => {
       if (maxPrice) filter.price.$lte = Number(maxPrice);
     }
 
-    if (search) {
-      filter.title = { $regex: search, $options: "i" };
+    const searchText = typeof search === "string" ? search.trim() : "";
+    if (searchText) {
+      const match = { $regex: escapeRegex(searchText), $options: "i" };
+      // Use $and: the visibility filter already owns the top-level $or.
+      filter.$and = [
+        {
+          $or: [{ title: match }, { description: match }, { location: match }],
+        },
+      ];
     }
 
     const { skip, limit, page } = getPagination(req);
-    let sortObj = { createdAt: -1 };
-    if (sort === "price-asc") sortObj = { price: 1 };
-    if (sort === "price-desc") sortObj = { price: -1 };
-    if (sort === "newest") sortObj = { createdAt: -1 };
+    // _id breaks ties so equal values keep a stable order across pages.
+    let sortObj = { createdAt: -1, _id: -1 };
+    if (sort === "price-asc") sortObj = { price: 1, _id: -1 };
+    if (sort === "price-desc") sortObj = { price: -1, _id: -1 };
 
     const total = await Listing.countDocuments(filter);
     const listings = await Listing.find(filter)
